@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""The aresx status-line provider for Codex: a stdio MCP server that Codex's custom status line reads."""
+import os
+import sys
+
+from aresx.statusline.server import main
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main())

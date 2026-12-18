@@ -1,0 +1,499 @@
+"""One supervisor serializes agent work. CLI commands append to its locked mailbox.
+
+The mailbox, receipts, turns, reports and token accounting live here and are the same for every agent. What differs
+per agent (how a turn starts, how a message reaches a running turn, how a turn is interrupted, and how its output and
+token use are read) sits behind the small session interface that codex.py and claude.py implement:
+
+    connect(job)            async context manager that owns the agent's process for this run
+    open(job, opts)         check the model, start or resume the conversation: {"thread", "history"}
+    remember(record, opts)  keep what the opened conversation reported in the job record
+    check_model(model)      refuse a model the agent does not offer
+    effort(job, opts)       the effort a turn runs with (None when the agent picks its own)
+    start(job, text, opts, client_id, dispatched)    start a turn with one message
+    steer(turn_id, text, client_id, dispatched)      add a message to the running turn; raises TurnEnded when it is over
+    interrupt(turn_id, timeout)         interrupt it; raises Retry when the agent cannot interrupt it yet
+    held()                  the client ids of messages the agent has and has not started on
+    events, translate(raw)  a queue of raw agent output and its translation into the events below
+    settle()                after the agent's process ended: the translated events that were still unread
+
+start and steer call dispatched() right before they write the message: from then on the agent may act on it. They
+return the id of the turn that has the message, or None when the agent only holds it (Claude decides by itself when a
+message starts). An opened, joined or dropped event then says what became of it; until then the message is "held".
+start raises Reopen, before dispatched(), when the conversation is open in a state the turn's settings can't change:
+the worker then closes the agent's process and opens the conversation afresh with those settings.
+
+Translated events are dicts with a "type": closed(error), rate_limits(rate_limits), opened(turn, clients) and
+joined(turn, clients) when the agent starts on held messages, in a new turn or in the open one, dropped(clients, state,
+reason, never_started) for messages it will not answer, own_turn(total, tokens, status, text) for work the agent did
+without a message, and per turn: usage(total, and tokens when the agent reports the turn's own use), agent(text),
+report(text), command(command, ...), files(paths), error(error) and completed(status, error).
+History entries are dicts: id, status, clients, started, ended, duration_ms, error, report.
+
+A job's `current` holds the settings the user last chose and we tried to send: they are saved in the same write that
+records the dispatch, so a lost acknowledgement or a crash cannot bring back an earlier, wider mode.
+"""
+import asyncio
+from contextlib import suppress
+import os
+import time
+import uuid
+
+from . import private, store
+from .processes import Disconnected, JobError, Rejected
+
+
+class TurnEnded(Rejected):
+    """The turn a message was meant for has ended. The message was not delivered."""
+
+
+class Retry(JobError):
+    """The agent cannot act on the turn yet. Retrying may succeed."""
+
+
+class Reopen(JobError):
+    """The open conversation keeps settings that the next turn must not run with. Nothing was sent; the request stays
+    queued, and the conversation opens afresh for it."""
+    request = None
+
+
+def settings(job, req):
+    """A turn's model, effort and sandbox: those of the latest start or continue, which may override them."""
+    return dict(job.get("current") or job["defaults"], **req["options"])
+
+
+def session_for(job):
+    if job["agent"] == "claude":
+        from .claude import Session
+    else:
+        from .codex import Session
+    return Session()
+
+
+class Worker:
+    def __init__(self, path, view, agent=None):
+        self.path = path
+        self.view = view
+        self.agent = agent
+        self.stopping = False
+        self.active = None
+        self.thread = None
+        self.outcome = "completed"
+        self.failure = None
+
+    async def open(self, job, req):
+        opts = settings(job, req)
+        opened = await self.agent.open(job, opts)
+        self.thread = opened["thread"]
+        with store.edit(self.path) as record:
+            record["thread_id"] = self.thread
+            active = self.confirm_history(record, opened["history"])
+            self.agent.remember(record, opts)
+        if active:
+            raise JobError("The resumed thread still has an active turn. Try again after it ends.")
+
+    def upsert_turn(self, job, msg, turn_id):
+        existing = next((t for t in job["turns"] if t["id"] == turn_id), None)
+        if existing:
+            return existing
+        # A message sent into a running turn and then held back starts its own turn later than it was sent.
+        started = store.stamp() if msg["delivery"] == "steer" else msg["dispatched_at"]
+        turn = dict(msg["settings"], id=turn_id, thread_id=self.thread,
+                    number=len(job["turns"]) + 1, started=started, ended=None,
+                    run=msg["run"], dispatch_number=msg["number"], outcome=None, duration=None,
+                    tokens=store.tokens(), tokens_known=False, report=None, error=None, posted=False,
+                    token_baseline=msg["token_baseline"].copy())
+        job["turns"].append(turn)
+        return turn
+
+    def confirm_history(self, job, turns):
+        by_id = {t["id"]: t for t in turns}
+        matches = {}
+        for history in turns:
+            for client in history["clients"]:
+                matches.setdefault(client, set()).add(history["id"])
+        for req in job["requests"]:
+            if not req["message"]:
+                continue
+            msg = job["messages"][req["message"] - 1]
+            if not msg.get("ack_pending") or msg["thread_id"] != self.thread:
+                continue
+            ids = matches.get(msg.get("client_id"), set())
+            if not ids:
+                continue
+            if len(ids) != 1:
+                msg["history_error"] = "Conflicting history for client message"
+                continue
+            turn_id = next(iter(ids))
+            if msg.get("delivery") == "steer" and (
+                    msg["expected_turn_id"] != turn_id or not any(t["id"] == turn_id for t in job["turns"])):
+                msg["history_error"] = "History does not confirm the expected steer turn"
+                continue
+            turn = self.upsert_turn(job, msg, turn_id)
+            turn["history_pending"] = True
+            msg.update(ack_pending=False, turn=turn["number"], turn_id=turn_id)
+            store.message_state(self.path, job, msg, "accepted")
+            store.receipt(self.path, job, req, True, "Delivery confirmed by thread history")
+        active = any(t["status"] == "active" for t in turns)
+        for turn in job["turns"]:
+            history = by_id.get(turn["id"])
+            if not turn.get("history_pending") or not history:
+                continue
+            status = history["status"]
+            if status not in ("completed", "interrupted", "failed"):
+                continue
+            if history["started"] is not None:
+                turn["started"] = store.timestamp(history["started"])
+            else:
+                turn.setdefault("start_time_source", "dispatch")
+            ended = turn["ended"]
+            if history["ended"] is not None:
+                ended = store.timestamp(history["ended"])
+            elif not ended:
+                turn["end_time_source"] = "observation"
+            duration = history["duration_ms"]
+            if history["report"] is not None:
+                store.atomic(self.path / f"report-{turn['number']}.md", (history["report"] + "\n").encode())
+            store.end_turn(self.path, job, turn, status, history["error"],
+                           ended, duration / 1000 if duration is not None else None)
+            turn["history_pending"] = False
+            batch = job["runs"][turn["run"] - 1]
+            batch["report"] = store.run_report(job, batch)
+        store.ledger(self.path, job)
+        return active
+
+    def busy(self):
+        """Whether a turn runs or the agent still has messages it will start on by itself."""
+        return bool(self.active or self.agent.held())
+
+    async def deliver(self, req, delivery, send, opts=None, chosen=None):
+        """Give the agent a message. `opts` are a new turn's resolved settings, `chosen` the ones the user set with
+        this start or continue."""
+        client_id = self.view.read()["messages"][req["message"] - 1].get("client_id") or str(uuid.uuid4())
+        before = {}
+
+        def dispatched():
+            if before:
+                return  # a second attempt at the same delivery
+            with store.edit(self.path) as job:
+                before.update({k: job.get(k) for k in ("current", "model", "effort", "sandbox")})
+                if opts:
+                    job.update(opts)
+                if chosen:
+                    job["current"] = chosen  # later sends, follow-ups and redirects keep these
+                job["messages"][req["message"] - 1].update(
+                    client_id=client_id, ack_pending=True, dispatched_at=store.stamp(), job_id=job["id"],
+                    run=len(job["runs"]), request=req["number"],
+                    expected_turn_id=self.active if delivery == "steer" else None,
+                    settings={k: job[k] for k in ("model", "effort", "sandbox")},
+                    thread_id=self.thread, token_baseline=job["token_total"].copy(), delivery=delivery)
+        try:
+            return await send(client_id, dispatched)
+        except Rejected:
+            if before:
+                with store.edit(self.path) as job:
+                    job["messages"][req["message"] - 1]["ack_pending"] = False
+                    if opts:
+                        job.update(before)
+            raise
+
+    async def begin(self, job, req):
+        msg = job["messages"][req["message"] - 1]
+        opts = settings(job, req)
+        chosen = dict(opts) if req["action"] in ("start", "continue") else None
+        self.agent.check_model(opts["model"])
+        opts["effort"] = self.agent.effort(job, opts)
+        turn_id = await self.deliver(
+            req, "turn", lambda client_id, dispatched: self.agent.start(job, msg["text"], opts, client_id, dispatched),
+            opts, chosen)
+        # The outcome and its error stay as they are until this turn ends: a message the agent only holds can still
+        # be cancelled, and then the run ends as before it, a failed run with its error.
+        with store.edit(self.path) as record:
+            record.update(state="running", error=None)
+            message = record["messages"][msg["number"] - 1]
+            if turn_id is None:
+                self.hold(record, message)  # the request is answered once the turn opens
+            else:
+                self.open_turn(record, turn_id, [message])
+
+    def hold(self, job, message):
+        message.update(ack_pending=False, turn=None, turn_id=None)
+        store.message_state(self.path, job, message, "held")
+
+    def open_turn(self, job, turn_id, messages):
+        turn = self.upsert_turn(job, messages[0], turn_id)
+        self.active = turn_id
+        self.place(job, turn, messages, f"Started turn {turn['number']}")
+        store.event(self.path, job, "turn_started", turn=turn["number"],
+                    **{k: turn[k] for k in ("model", "effort", "sandbox")})
+
+    def place(self, job, turn, messages, result):
+        for message in messages:
+            message.update(turn=turn["number"], turn_id=turn["id"], ack_pending=False)
+            store.message_state(self.path, job, message, "accepted")
+            self.answer(job, message, True, result)
+
+    def answer(self, job, message, success, result):
+        """Settle the request that brought the message, unless it was answered when the message was sent."""
+        for req in job["requests"]:
+            if req["message"] == message["number"] and req["state"] == "queued":
+                store.receipt(self.path, job, req, success, result)
+
+    def drain(self, limit=None):
+        count = 0
+        while not self.agent.events.empty() and (limit is None or count < limit):
+            for event in self.agent.translate(self.agent.events.get_nowait()):
+                self.notification(event)
+            count += 1
+
+    async def interrupt(self, timeout=3):
+        turn_id = self.active
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                await self.agent.interrupt(turn_id, max(.05, deadline - time.monotonic()))
+                return
+            except Retry:
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(.1)
+                self.drain()
+                if self.active != turn_id:
+                    if self.outcome == "interrupted":
+                        return
+                    raise JobError(f"Turn already ended: {self.outcome}") from None
+
+    async def command(self, job, req):
+        action = req["action"]
+        if req["message"] and not self.busy():
+            await self.begin(job, req)
+            return
+        if action == "continue":
+            raise JobError("A turn is running. Use send or redirect.")
+        if action == "interrupt" and not self.busy():
+            raise JobError("No turn is running")
+        if action in ("interrupt", "redirect"):
+            await self.interrupt()
+        if action == "send":
+            msg = job["messages"][req["message"] - 1]
+            try:
+                turn_id = await self.deliver(req, "steer", lambda client_id, dispatched: self.agent.steer(
+                    self.active, msg["text"], client_id, dispatched))
+            except TurnEnded:
+                # Leave the same message queued. The loop starts it exactly once
+                # after the matching completion, in either wire order.
+                with store.edit(self.path) as record:
+                    store.receipt(self.path, record, record["requests"][req["number"] - 1],
+                                  True, "Turn ended. Message queued for a new turn")
+                return
+        with store.edit(self.path) as record:
+            current = record["requests"][req["number"] - 1]
+            if action == "send":
+                message = record["messages"][req["message"] - 1]
+                if turn_id is None:
+                    self.hold(record, message)
+                else:
+                    self.place(record, next(t for t in record["turns"] if t["id"] == turn_id), [message],
+                               "Steer accepted")
+            result = {"after": "Follow-up queued", "redirect": "Redirect queued after interrupt",
+                      "interrupt": "Interrupt accepted", "send": "Steer accepted"}[action]
+            store.receipt(self.path, record, current, True, result)
+
+    def notification(self, event):
+        kind = event["type"]
+        if kind == "closed":
+            raise JobError(event["error"])
+        if kind == "rate_limits":
+            with store.edit(self.path) as job:
+                store.event(self.path, job, "rate_limits", rate_limits=event["rate_limits"])
+            return
+        if kind in ("opened", "joined", "dropped"):
+            with store.edit(self.path) as job:
+                messages = [m for m in job["messages"] if m.get("client_id") in event["clients"]]
+                if kind == "opened":
+                    self.open_turn(job, event["turn"], messages)
+                elif kind == "joined":
+                    turn = next(t for t in job["turns"] if t["id"] == event["turn"])
+                    self.place(job, turn, messages, f"Joined turn {turn['number']}")
+                else:
+                    self.drop(job, messages, event)
+            return
+        if kind == "own_turn":
+            with store.edit(self.path) as job:
+                # Part of the job's use, but of no turn: it answers none of our messages.
+                job["token_total"] = event["total"]
+                store.event(self.path, job, "own_turn", outcome=event["status"], tokens=event["tokens"],
+                            text=event["text"])
+            return
+        if not self.active or event.get("turn") != self.active:
+            return
+        with store.edit(self.path) as job:
+            turn = next(t for t in job["turns"] if t["id"] == self.active)
+            number = turn["number"]
+            if kind == "usage" and "tokens" in event:
+                # The agent measured this turn by itself, so a gap before it changes nothing.
+                job.pop("token_gap", False)
+                turn.update(tokens=dict(event["tokens"]), usage_observed=True, tokens_known=True)
+                job["token_total"] = event["total"]
+                job["last_activity"] = store.stamp()
+            elif kind == "usage":
+                total = event["total"]
+                if job.pop("token_gap", False):
+                    turn.update(token_baseline=total, incomplete_interval=True)
+                turn["usage_observed"] = True
+                turn["tokens_known"] = not turn.get("incomplete_interval", False)
+                base = turn["token_baseline"]
+                if total["input"] < base["input"] or total["output"] < base["output"]:
+                    base = turn["token_baseline"] = store.tokens()
+                turn["tokens"] = {k: max(0, total[k] - base[k]) for k in total}
+                job["token_total"] = total
+                job["last_activity"] = store.stamp()
+            elif kind == "agent":
+                store.event(self.path, job, "agent", turn=number, text=event["text"])
+            elif kind == "report":
+                store.atomic(self.path / f"report-{number}.md", (event["text"] + "\n").encode())
+            elif kind == "command":
+                store.event(self.path, job, "command", turn=number,
+                            **{k: v for k, v in event.items() if k not in ("type", "turn")})
+            elif kind == "files":
+                store.event(self.path, job, "files", turn=number, paths=event["paths"])
+            elif kind == "error":
+                store.event(self.path, job, "error", turn=number, error=event["error"])
+            elif kind == "completed":
+                self.outcome = event["status"]
+                if self.outcome not in ("completed", "failed", "interrupted"):
+                    raise JobError(f"Unknown turn outcome: {self.outcome}")
+                self.failure = event.get("error")
+                if not turn.get("usage_observed"):
+                    job["token_gap"] = True
+                store.end_turn(self.path, job, turn, self.outcome, self.failure)
+                store.ledger(self.path, job)
+                self.active = None
+
+    def drop(self, job, messages, event):
+        for message in messages:
+            message.update(turn=None, turn_id=None, ack_pending=False)
+            if event["never_started"]:
+                message["never_started"] = True  # the agent did nothing for it, so its conversation may not exist
+            store.message_state(self.path, job, message, event["state"], event["reason"])
+            self.answer(job, message, False, event["reason"])
+        if event["state"] == "cancelled" and not self.active and self.outcome != "failed":
+            # A failure stays the run's outcome, also when the cancellation comes after the failed turn's result.
+            self.outcome, self.failure = "interrupted", None
+
+    def settle(self):
+        """The agent's process has ended: record what it still said. How the run ended is already decided."""
+        for event in self.agent.settle():
+            if event["type"] == "closed" or (
+                    self.stopping and event["type"] == "completed" and event["status"] == "interrupted"):
+                continue  # a stop ends its turn as stopped, although it interrupts it first
+            self.notification(event)
+
+    async def run(self):
+        job = self.view.read()
+        self.agent = self.agent or session_for(job)
+        req = next(r for r in job["requests"] if r["state"] == "queued")
+        try:
+            while True:
+                async with self.agent.connect(job):
+                    await self.open(job, req)
+                    try:
+                        return await self.serve()
+                    except Reopen as reopen:
+                        req = reopen.request
+                job = self.view.read()
+        finally:
+            self.settle()
+
+    @staticmethod
+    def message_is(job, req, state):
+        return bool(req["message"]) and job["messages"][req["message"] - 1]["state"] == state
+
+    async def serve(self):
+        while not self.stopping:
+            # Preserve the agent's ordering while still servicing the mailbox
+            # during sustained progress. Streaming deltas never enter this queue.
+            self.drain(32)
+            job = self.view.read()
+            if store.stopping(self.path, job):
+                await asyncio.sleep(.05)
+                continue
+            # The request of a held message waits for the agent to start on it.
+            req = next((r for r in job["requests"] if r["state"] == "queued" and not self.message_is(job, r, "held")), None)
+            busy = self.busy()
+            if not busy:
+                queued = [r for r in job["requests"] if self.message_is(job, r, "queued")]
+                if queued and (not req or req["action"] not in ("interrupt", "start", "continue")):
+                    req = min(queued, key=lambda r: (r["action"] != "redirect", r["number"]))
+            if req:
+                starting_turn = not busy and req["message"] is not None
+                try:
+                    await self.command(job, req)
+                except (Disconnected, OSError):
+                    raise
+                except Reopen as reopen:
+                    reopen.request = req
+                    raise
+                except JobError as error:
+                    with store.edit(self.path) as record:
+                        store.receipt(self.path, record, record["requests"][req["number"] - 1],
+                                      False, str(error))
+                    if starting_turn:
+                        self.outcome, self.failure = "failed", str(error)
+                continue
+            if not busy:
+                with store.edit(self.path) as current:
+                    if any(r["state"] == "queued" for r in current["requests"]):
+                        continue
+                    self.seal(current)
+                return True
+            try:
+                raw = await asyncio.wait_for(self.agent.events.get(), .08)
+            except asyncio.TimeoutError:
+                continue
+            for event in self.agent.translate(raw):
+                self.notification(event)
+
+    def seal(self, job):
+        job["runs"][-1]["proposal"] = dict(state=self.outcome, error=self.failure)
+        job["state"] = "finishing"
+
+
+async def supervise(path):
+    view = store.JobView(path)
+    worker = Worker(path, view, session_for(view.read()))
+    task = asyncio.create_task(worker.run())
+    try:
+        while not task.done():
+            run = view.read()["runs"][-1]
+            if (run.get("deadline") and time.time() >= run["deadline"] and not run.get("proposal")
+                    and not store.stopping(path, view.read())):
+                # Nobody may be waiting to stop this run (a reviewer's runner can die): stop it as `stop` would.
+                with store.edit(path) as job:
+                    if not job["runs"][-1].get("proposal"):  # a sealed run is over; only its agent still closes
+                        job["runs"][-1]["deadline_passed"] = True
+                        store.event(path, job, "time_limit")
+                        with private.directory(path) as fd, private.open_at(fd, store.stop_file(path, job).name, "ab"):
+                            pass
+            if store.stopping(path, view.read()):
+                if worker.busy():
+                    with suppress(Exception):  # the worker waits while a stop is pending, so the agent is still there
+                        await worker.interrupt(timeout=.7)
+                worker.stopping = True
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                break
+            await asyncio.wait([task], timeout=.06)
+        if not task.cancelled() and await task:
+            return  # sealed and disconnected; the guardian now owns completion
+    except Exception as error:
+        worker.outcome, worker.failure = "failed", str(error)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    # Normal completion sealed the mailbox before closing the transport. Crashes
+    # and stop requests still need a proposal, or the guardian records failure.
+    with store.edit(path) as job:
+        if (job["owner"] and job["owner"]["pid"] == os.getpid()
+                and not job["runs"][-1]["ended"] and not job["runs"][-1].get("proposal")):
+            worker.seal(job)

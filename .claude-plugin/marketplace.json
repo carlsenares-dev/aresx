@@ -1,0 +1,14 @@
+{
+  "name": "carlsenares-tools",
+  "description": "Cross-family agent jobs and reviews for Claude Code and Codex.",
+  "owner": {
+    "name": "carlsenares"
+  },
+  "plugins": [
+    {
+      "name": "aresx",
+      "source": "./",
+      "description": "Run and steer the other family's agent as a job (Codex from Claude Code, Claude from Codex), and run reviews whose findings the other family checks."
+    }
+  ]
+}

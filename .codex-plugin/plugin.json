@@ -1,0 +1,18 @@
+{
+  "name": "aresx",
+  "version": "1.2.0",
+  "description": "Run and steer the other family's agent as a job (Codex from Claude Code, Claude from Codex), and run reviews whose findings the other family checks.",
+  "author": {
+    "name": "carlsenares"
+  },
+  "license": "MIT",
+  "skills": "./codex-skills/",
+  "mcpServers": "./codex-mcp.json",
+  "interface": {
+    "displayName": "aresx",
+    "shortDescription": "Claude Code jobs and cross-family reviews",
+    "composerIcon": "./assets/composer-icon.png",
+    "logo": "./assets/logo.png",
+    "brandColor": "#C2C8CF"
+  }
+}

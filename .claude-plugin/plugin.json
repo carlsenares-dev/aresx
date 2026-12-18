@@ -1,0 +1,202 @@
+{
+  "name": "aresx",
+  "version": "1.2.0",
+  "description": "Run and steer the other family's agent as a job (Codex from Claude Code, Claude from Codex), and run reviews whose findings the other family checks.",
+  "author": {
+    "name": "carlsenares"
+  },
+  "license": "MIT",
+  "icon": "./.claude-plugin/icon.png",
+  "hooks": "./display/hooks.json",
+  "types": "./display/state.d.ts",
+  "userConfig": {
+    "display": {
+      "type": "boolean",
+      "title": "aresx display",
+      "description": "Whether aresx shows anything: the jobs and Codex usage row, the jobs strip and its notes. /aresx settings has every other setting.",
+      "default": true
+    },
+    "jobs_where": {
+      "type": "string",
+      "title": "Jobs show on",
+      "description": "Where running and just-ended jobs show: the status line, the spot beside the prompt (fullscreen layout only), or nowhere.",
+      "default": "status line",
+      "options": [
+        "status line",
+        "beside the prompt",
+        "off"
+      ]
+    },
+    "job_details": {
+      "type": "string",
+      "title": "Job details",
+      "description": "What the status line shows of a running job besides its name. As set before (the default): what show_time, show_tokens and show_stage say, all on unless changed: time and tokens.",
+      "options": [
+        "time and tokens",
+        "time only",
+        "name only",
+        "as set before"
+      ],
+      "default": "as set before"
+    },
+    "strip": {
+      "type": "string",
+      "title": "Jobs strip",
+      "description": "When the strip above the prompt shows: only after /aresx, or also by itself while jobs run.",
+      "default": "on demand",
+      "options": [
+        "on demand",
+        "while jobs run"
+      ]
+    },
+    "which_jobs": {
+      "type": "string",
+      "title": "Which jobs",
+      "description": "Jobs started from this session, from this folder, or all of them.",
+      "default": "this session",
+      "options": [
+        "this session",
+        "this folder",
+        "all"
+      ]
+    },
+    "toasts": {
+      "type": "string",
+      "title": "Notes when jobs end",
+      "description": "A short note when a job or review ends.",
+      "default": "ends and failures",
+      "options": [
+        "ends and failures",
+        "failures only",
+        "off"
+      ]
+    },
+    "usage_where": {
+      "type": "string",
+      "title": "Codex usage shows on",
+      "description": "Where the Codex week usage shows: the status line, beside the prompt (fullscreen layout only), or nowhere (/aresx usage still works).",
+      "default": "status line",
+      "options": [
+        "status line",
+        "beside the prompt",
+        "off"
+      ]
+    },
+    "usage_warning": {
+      "type": "string",
+      "title": "Usage warning",
+      "description": "Codex usage at or past this percent shows in the warning color. As set before (the default): the warn_at number, 85 unless changed.",
+      "options": [
+        "off",
+        "75%",
+        "85%",
+        "95%",
+        "as set before"
+      ],
+      "default": "as set before"
+    },
+    "five_hour": {
+      "type": "string",
+      "title": "5-hour figure",
+      "description": "When an account's 5-hour usage shows: when high (50% or more), always, or never. As set before (the default): from the five_hour_from percent, 50 unless changed.",
+      "options": [
+        "when high",
+        "always",
+        "never",
+        "as set before"
+      ],
+      "default": "as set before"
+    },
+    "line_color": {
+      "type": "string",
+      "title": "Color",
+      "description": "The color of the jobs and usage row, by the terminal's own color names. As set before (the default): the older color setting, normal unless changed.",
+      "options": [
+        "normal",
+        "grey",
+        "blue",
+        "green",
+        "cyan",
+        "purple",
+        "orange",
+        "as set before"
+      ],
+      "default": "as set before"
+    },
+    "terminal": {
+      "type": "string",
+      "title": "Open in",
+      "description": "Where Open in Codex or Claude opens a finished job's conversation: this terminal is the one Claude Code runs in. Warp opens the folder and puts the command on the clipboard.",
+      "default": "this terminal",
+      "options": [
+        "this terminal",
+        "Terminal",
+        "iTerm",
+        "Warp",
+        "copy the command"
+      ]
+    },
+    "codex_accounts": {
+      "type": "string",
+      "title": "Codex accounts",
+      "description": "Codex accounts to show usage for, as name=folder separated by commas. An empty list reads the default Codex home (absolute CODEX_HOME, otherwise ~/.codex).",
+      "default": ""
+    },
+    "short_name": {
+      "type": "string",
+      "title": "Short command",
+      "description": "A second, shorter name for /aresx (for example jx). Left out when another command has it.",
+      "default": ""
+    },
+    "usage_minutes": {
+      "type": "number",
+      "title": "Usage refresh (minutes)",
+      "description": "How often Codex usage is read, at least 2 minutes. The read costs no tokens.",
+      "default": 5
+    },
+    "show_time": {
+      "type": "boolean",
+      "title": "Show running time",
+      "description": "A running job's time on the status line. Replaced by job_details, which wins once set.",
+      "default": true
+    },
+    "show_tokens": {
+      "type": "boolean",
+      "title": "Show tokens",
+      "description": "A running job's tokens on the status line. Replaced by job_details, which wins once set.",
+      "default": true
+    },
+    "show_stage": {
+      "type": "boolean",
+      "title": "Show review stage",
+      "description": "A review's stage (checking 3/6) on the status line. Replaced by job_details, which wins once set.",
+      "default": true
+    },
+    "warn_at": {
+      "type": "number",
+      "title": "Warning level (%)",
+      "description": "Codex usage at or past this percent shows in the warning color. Replaced by usage_warning, which wins once set.",
+      "default": 85
+    },
+    "five_hour_from": {
+      "type": "number",
+      "title": "5-hour figure from (%)",
+      "description": "An account's 5-hour usage shows once it reaches this percent. Replaced by five_hour, which wins once set.",
+      "default": 50
+    },
+    "color": {
+      "type": "string",
+      "title": "Status line color",
+      "description": "The color of the jobs and usage row. Replaced by line_color, which wins once set.",
+      "default": "normal",
+      "options": [
+        "normal",
+        "dim",
+        "accent",
+        "blue",
+        "green",
+        "purple"
+      ]
+    }
+  }
+}

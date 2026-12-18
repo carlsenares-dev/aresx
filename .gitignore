@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.test-tmp/
+.DS_Store
+tsconfig.json
+.claude-plugin/types/
