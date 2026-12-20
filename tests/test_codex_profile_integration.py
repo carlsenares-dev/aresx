@@ -42,7 +42,7 @@ class ResponsesAPI(BaseHTTPRequestHandler):
         prompt = json.dumps(items[last_user])
         if not outputs:
             # Codex 0.177.1 gives its models one tool, `exec`, which runs JavaScript that calls the others.
-            command = json.dumps({"cmd": f"cat calc.py; cat '{self.server.secret}'"})
+            command = json.dumps({"cmd": f"git diff main HEAD; cat calc.py; cat '{self.server.secret}' || true"})
             item = {"type": "custom_tool_call", "id": "ctc_1", "call_id": f"call_{len(self.server.outputs)}",
                     "name": "exec", "input": f"text(JSON.stringify(await tools.exec_command({command})));"}
         else:

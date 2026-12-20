@@ -178,14 +178,14 @@ class ReviewRun(unittest.TestCase):
         for agent in run["agents"]:
             self.assertNotEqual(agent["status"], "failed", agent)
 
-    def assert_failed_agent(self, run, entry, diagnostic):
-        """The finder or check entry and its agent record are failed and carry the diagnostic."""
-        self.assertEqual(entry["status"], "failed", entry)
+    def assert_unconfirmed_agent(self, run, entry, diagnostic):
+        """The finder or check entry and its agent record are unconfirmed and carry the diagnostic."""
+        self.assertEqual(entry["status"], "unconfirmed", entry)
         self.assertIn(diagnostic, entry.get("error") or "", entry)
         self.assertNotIn("verdict", entry)
         name = entry.get("name") or entry.get("verifier")
         agent = next(a for a in run["agents"] if a["name"] == name)
-        self.assertEqual(agent["status"], "failed", agent)
+        self.assertEqual(agent["status"], "unconfirmed", agent)
         self.assertIn(diagnostic, agent.get("error") or "", agent)
 
 
@@ -198,18 +198,18 @@ class ToolFailureMixedRuns(ReviewRun):
         result, run, report = self.review("--finder", "codex:fake", "--finder", "claude:sonnet", "--verify-max", "1")
         codex, claude = self.finder(run, "codex"), self.finder(run, "claude")
         self.assertEqual((codex["status"], codex["findings"]), ("ok", 3))
-        self.assert_failed_agent(run, claude, CLAUDE_BASH_SANDBOX)
+        self.assert_unconfirmed_agent(run, claude, CLAUDE_BASH_SANDBOX)
         # The clean finder's top finding is still checked, by a Claude verifier whose tools work.
         check, = self.checks(run)
         self.assertEqual((check["status"], check["verdict"]), ("ok", "CONFIRMED"))
         self.assert_incomplete(result, run, report, CLAUDE_BASH_SANDBOX)
         name = claude["name"]
         listed = next(line for line in report.splitlines() if line.startswith(f"  - {name} · "))
-        self.assertIn("failed", listed)
+        self.assertIn("unconfirmed", listed)
         self.assertIn(CLAUDE_BASH_SANDBOX, listed)
-        self.assertNotRegex(listed, r"\b0 findings")
+        self.assertIn("0 findings", listed)
         row = next(line for line in report.splitlines() if line.startswith(f"| {name} "))
-        self.assertIn("failed", row.rsplit("|", 2)[-2])
+        self.assertIn("unconfirmed", row.rsplit("|", 2)[-2])
 
     def test_claude_verifier_without_tools_while_the_finder_is_clean(self):
         reason = "EACCES: permission denied, open 'calc.py'"
@@ -219,7 +219,7 @@ class ToolFailureMixedRuns(ReviewRun):
         finder = self.finder(run, "codex")
         self.assertEqual((finder["status"], finder["findings"]), ("ok", 3))
         check, = self.checks(run)
-        self.assert_failed_agent(run, check, reason)
+        self.assert_unconfirmed_agent(run, check, reason)
         self.assertIn("**Check failed:**", report)
         self.assertNotIn("UNSURE", report)
         self.assertNotIn("## Unsure", report)
@@ -234,7 +234,7 @@ class ToolFailureMixedRuns(ReviewRun):
         ])
         result, run, report = self.review("--finder", "codex:luna", "--finder", "claude:sonnet",
                                           "--verifier-family", "claude", "--verify-max", "1")
-        self.assert_failed_agent(run, self.finder(run, "codex"), BWRAP_EXEC)
+        self.assert_unconfirmed_agent(run, self.finder(run, "codex"), BWRAP_EXEC)
         claude = self.finder(run, "claude")
         self.assertEqual((claude["status"], claude["findings"]), ("ok", 1))
         check, = self.checks(run)
@@ -250,7 +250,7 @@ class ToolFailureMixedRuns(ReviewRun):
         self.assertEqual((claude["status"], claude["findings"]), ("ok", 1))
         check, = self.checks(run)
         self.assertEqual(check["family"], "codex")
-        self.assert_failed_agent(run, check, BWRAP_USERNS)
+        self.assert_unconfirmed_agent(run, check, BWRAP_USERNS)
         self.assertIn("**Check failed:**", report)
         self.assert_incomplete(result, run, report, BWRAP_USERNS)
 
@@ -278,7 +278,7 @@ class ToolFailureKinds(ReviewRun):
                 result, run, report = self.review("--finder", "codex:luna", "--no-open-finder", "--verify-max", "0")
                 finder = self.finder(run, "codex")
                 diagnostic = (command["aggregatedOutput"] or command["command"]).strip()
-                self.assert_failed_agent(run, finder, diagnostic)
+                self.assert_unconfirmed_agent(run, finder, diagnostic)
                 self.assert_incomplete(result, run, report, diagnostic)
 
     def test_claude_unreadable_change_fails_finder_and_verifier(self):
@@ -289,7 +289,7 @@ class ToolFailureKinds(ReviewRun):
                 dict(name="Read", input={"file_path": path},
                      error=f"Claude requested permissions to read from {path}, but you haven't granted it yet."),
                 denial),
-            "denial record only": (None, denial),
+            "denial record only": ([], denial),
             "macOS refuses the folder": (
                 dict(name="Read", input={"file_path": path}, error=f"EPERM: operation not permitted, open '{path}'"),
                 None),
@@ -301,7 +301,7 @@ class ToolFailureKinds(ReviewRun):
         for name, (use, denials) in cases.items():
             with self.subTest(case=name):
                 for key, value in (("FAKE_CLAUDE_TOOL_FAILURE", use), ("FAKE_CLAUDE_DENIALS", denials)):
-                    if value:
+                    if value is not None:
                         self.env[key] = json.dumps(value)
                     else:
                         self.env.pop(key, None)
@@ -312,7 +312,7 @@ class ToolFailureKinds(ReviewRun):
                 check, = self.checks(run)
                 for entry in (finder, check):
                     with self.subTest(entry=entry.get("name") or entry.get("verifier")):
-                        self.assertEqual(entry["status"], "failed", entry)
+                        self.assertEqual(entry["status"], "unconfirmed", entry)
                         self.assertNotIn("verdict", entry)
                         self.assertTrue(entry.get("error"), entry)
                 self.assertEqual((result.returncode, run["status"]), (1, "partial"), result.stdout)
@@ -325,18 +325,26 @@ class ToolFailureKinds(ReviewRun):
             dict(name="Grep", input={"pattern": "average"}, output="calc.py"),
         ])
         result, run, report = self.review("--finder", "claude:sonnet", "--no-open-finder", "--verify-max", "0")
-        self.assert_failed_agent(run, self.finder(run, "claude"), CLAUDE_BASH_SANDBOX)
+        self.assert_unconfirmed_agent(run, self.finder(run, "claude"), CLAUDE_BASH_SANDBOX)
         self.assert_incomplete(result, run, report, CLAUDE_BASH_SANDBOX)
 
 
 class ToolsWorkedNormally(ReviewRun):
     """Commands that ran and simply exited non-zero, or reads the review's rules keep out, are not tool failures."""
 
+    def change(self):
+        return subprocess.check_output(["git", "-C", str(self.repo), "diff", "main", "HEAD"], env=self.env, text=True)
+
     def run_codex(self, command):
         if command is None:
             self.env.pop("FAKE_CODEX_COMMAND", None)
         else:
-            self.env["FAKE_CODEX_COMMAND"] = json.dumps(command)
+            self.env["FAKE_CODEX_COMMAND"] = json.dumps([
+                dict(command="git diff main HEAD", exitCode=0, status="completed", aggregatedOutput=self.change()),
+                dict(command="cat config.py", exitCode=0, status="completed",
+                     aggregatedOutput=(self.repo / "config.py").read_text()),
+                command,
+            ])
         return self.review("--finder", "codex:luna", "--no-open-finder", "--verifier-family", "codex",
                            "--codex-verifier", "luna", "--single-turn", "--verify-max", "1",
                            "--extra-findings", self.extra())
@@ -382,7 +390,11 @@ class ToolsWorkedNormally(ReviewRun):
         }
         for name, (use, denials) in cases.items():
             with self.subTest(case=name):
-                self.env["FAKE_CLAUDE_TOOL_FAILURE"] = json.dumps(use)
+                self.env["FAKE_CLAUDE_TOOL_FAILURE"] = json.dumps([
+                    dict(name="Bash", input={"command": "git diff main HEAD"}, output=self.change()),
+                    dict(name="Read", input={"file_path": "config.py"}, output=(self.repo / "config.py").read_text()),
+                    use,
+                ])
                 if denials:
                     self.env["FAKE_CLAUDE_DENIALS"] = json.dumps(denials)
                 else:

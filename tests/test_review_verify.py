@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -47,7 +48,7 @@ def finding(finder, path, start=None, end=None, kind="bug", title="t", claim="c"
 
 
 class SpecTests(unittest.TestCase):
-    def test_linux_npm_codex_profile_reads_only_the_native_bundle(self):
+    def test_linux_npm_codex_profile_reads_only_the_platform_package_or_binary(self):
         for layout in ("adjacent dependency", "nested dependency", "bundled"):
             with self.subTest(layout=layout), tempfile.TemporaryDirectory() as folder:
                 home = Path(folder).resolve()
@@ -90,10 +91,14 @@ class SpecTests(unittest.TestCase):
                         config = rv.codex_permissions(*args)[-1]
                     with patch.object(rv.processes, "MAC", True):
                         mac_config = rv.codex_permissions(*args)[-1]
-                self.assertIn(f'"{bundle}"="read"', config)
-                for path in (prefix, modules, package, native, vendor, wrong, launcher):
+                allowed = binary if layout == "bundled" else native
+                self.assertIn(f'"{allowed}"="read"', config)
+                for path in (prefix, modules, package, bundle, vendor, wrong, launcher):
                     self.assertNotIn(f'"{path}"=', config)
-                self.assertNotIn(f'"{bundle}"=', mac_config)
+                self.assertNotIn(f'"{allowed}"=', mac_config)
+                with patch.dict(os.environ, dict(env, CODEX_BIN=str(binary)), clear=True), \
+                        patch.object(rv.processes, "MAC", False), patch("platform.machine", return_value="x86_64"):
+                    self.assertIn(f'"{allowed}"="read"', rv.codex_permissions(*args)[-1])
 
     def test_linux_codex_profile_reads_the_resolved_installation(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -101,7 +106,7 @@ class SpecTests(unittest.TestCase):
             local_bin = home / ".local/bin"
             local_bin.mkdir(parents=True)
             releases = home / ".codex/packages/standalone/releases"
-            release = releases / "current-version"
+            release = releases / "0.179.0-x86_64-unknown-linux-musl"
             binary = release / "bin/codex"
             binary.parent.mkdir(parents=True)
             binary.write_text("#!/bin/sh\n")
@@ -111,12 +116,52 @@ class SpecTests(unittest.TestCase):
             with patch.dict(os.environ, env, clear=True), patch.object(rv.processes, "MAC", False):
                 args = ("finder", home / "repo", home / "scratch", [])
                 config = rv.codex_permissions(*args)[-1]
-                self.assertIn(f'"{binary}"="read"', config)
-                (release / "codex-package.json").write_text("{}")
-                config = rv.codex_permissions(*args)[-1]
                 self.assertIn(f'"{release}"="read"', config)
                 for path in (releases, releases.parent, home / ".codex"):
                     self.assertNotIn(f'"{path}"=', config)
+
+    def test_linux_codex_does_not_grant_an_install_folder_with_account_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            home = root / "home"
+            release = root / "releases/0.179.0-x86_64-unknown-linux-musl"
+            codex_home = home / ".codex"
+            package = root / "node_modules/@openai/codex"
+            native = package.with_name("codex-linux-x64")
+            launcher = package / "bin/codex.js"
+            for path in (launcher, native / "vendor/x86_64-unknown-linux-musl/bin/codex",
+                         release / "bin/codex", codex_home / "bin/codex"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+            for path in (package, native):
+                (path / "package.json").write_text("{}")
+            (codex_home / "codex-package.json").write_text("{}")
+            for path, sensitive in ((codex_home, codex_home), (release, release / "config.toml"),
+                                    (native, native / "nested/auth.json"), (native, native / "sessions")):
+                if sensitive != codex_home:
+                    sensitive.parent.mkdir(parents=True, exist_ok=True)
+                    sensitive.touch()
+                binary = next(path.glob("**/bin/codex"))
+                selected = launcher if path == native else binary
+                env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "CODEX_BIN": str(selected)}
+                with self.subTest(sensitive=sensitive.name), patch.dict(os.environ, env, clear=True), \
+                        patch.object(rv.processes, "MAC", False), patch("platform.machine", return_value="x86_64"):
+                    config = rv.codex_permissions("finder", root / "repo", root / "scratch", [])[-1]
+                    self.assertIn(f'"{binary}"="read"', config)
+                    self.assertNotIn(f'"{path}"=', config)
+                if sensitive != codex_home:
+                    sensitive.unlink()
+            bundle = native / "vendor/x86_64-unknown-linux-musl"
+            shutil.rmtree(bundle)
+            bundle.symlink_to(codex_home, target_is_directory=True)
+            env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "CODEX_BIN": str(launcher)}
+            with patch.dict(os.environ, env, clear=True), patch.object(rv.processes, "MAC", False), \
+                    patch("platform.machine", return_value="x86_64"):
+                config = rv.codex_permissions("finder", root / "repo", root / "scratch", [])[-1]
+                self.assertIn(f'"{codex_home / "bin/codex"}"="read"', config)
+                self.assertNotIn(f'"{codex_home}"=', config)
+                self.assertNotIn(f'"{native}"=', config)
 
     def test_codex_job_subprocess_timeout_exceeds_startup_ack(self):
         with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
@@ -624,7 +669,8 @@ class PipelineTests(unittest.TestCase):
 
     def run_tool(self, *args, timeout=120):
         result = subprocess.run(self.command(*args), env=self.env, capture_output=True, text=True, timeout=timeout)
-        report = self.base / "run/report.json"
+        folder = Path(args[args.index("--out") + 1]) if "--out" in args else self.base / "run"
+        report = folder / "report.json"
         return result, json.loads(report.read_text()) if report.exists() else None
 
     def prompts(self):
@@ -800,49 +846,168 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual((folder / f"outputs/{agent['name']}-2-claim.stderr.txt").read_text(), reason + "\n")
                 self.assertIn(f"**Check failed:** {reason}", (folder / "report.md").read_text())
 
-    def assert_review_tool_failure(self, family, reason, model):
-        result, run = self.run_tool(
-            "--finder", f"{family}:{model}", "--verifier-family", family, f"--{family}-verifier", model,
-            "--single-turn", "--verify-max", "1", "--extra-findings", str(self.extra("Recalculate the result")))
-        finder, = run["finders"]
+    def evidence_run(self, *args, folder=None):
+        return self.run_tool("--finder", "codex:fake", "--finder", "claude:sonnet", "--no-open-finder",
+                             "--verify-max", "0", *args, *(("--out", str(folder)) if folder else ()))
+
+    def tool_results(self, successes=(), errors=()):
+        """Send the same command results through each family's event format."""
+        commands = [(command, text, 0) for command, text in successes] + list(errors)
+        self.env["FAKE_REVIEW_CODEX_COMMANDS"] = json.dumps([
+            dict(command=command, output=text, exit_code=code, status="failed" if code else "completed")
+            for command, text, code in commands])
+        self.env["FAKE_CLAUDE_TOOL_RESULTS"] = json.dumps([
+            dict(name="Bash", input={"command": command}, output=text) for command, text in successes] + [
+            dict(name="Bash", input={"command": command}, error=text) for command, text, _ in errors])
+
+    def change_output(self):
+        return subprocess.check_output(["git", "-C", str(self.repo), "diff", "main", "HEAD"], env=self.env, text=True)
+
+    def commit_files(self):
+        self.git("-C", str(self.repo), "add", ".")
+        self.git("-C", str(self.repo), "commit", "-qm", "extend change")
+
+    def test_proof_of_read_cases(self):
+        (self.repo / "docs/DESIGN.md").write_text("Access errors include permission denied.\n")
+        self.commit_files()
+        diff = self.change_output()
+        errors = [
+            ("cat missing", "No such file or directory", 1),
+            ("git show main:new", "fatal: path 'new' does not exist in 'main'", 128),
+            ("git log missing", "fatal: unknown revision", 128),
+            ("./helper", "Permission denied", 126),
+            ("rg average", "rg: command not found", 127),
+            ("cat /outside", "cat: /outside: Permission denied", 1),
+        ]
+        for name, successes, failures, status in (
+            ("sandbox launch", [], [("git diff", "bwrap: execvp codex: No such file", 1)], "unconfirmed"),
+            ("ordinary command errors", [("git diff", diff)], errors, "ok"),
+            ("denied compound command then diff", [("git diff", diff)], [
+                ("git diff && cat calc.py", "tool call denied", 1)], "ok"),
+            ("pipeline exits zero", [("git diff | head", "fatal: cannot read git data")], [], "unconfirmed"),
+            ("git global options", [("git -C . diff", diff), ("git --no-pager show", diff)], [], "ok"),
+            ("git global options without output from the change", [], [
+                ("git -C . diff", "fatal: not a git repository", 128),
+                ("git --no-pager show", "error: unable to read file", 1)], "unconfirmed"),
+            ("bad objects and alternates", [], [("git diff", "error: unable to normalize alternate object path", 1),
+                                                ("git diff", "fatal: bad object HEAD", 128)], "unconfirmed"),
+            ("no tool events", [], [], "unconfirmed"),
+            ("error words in diff", [("git diff", diff)], [], "ok"),
+        ):
+            with self.subTest(case=name):
+                self.tool_results(successes, failures)
+                if name == "sandbox launch":
+                    self.env["FAKE_CLAUDE_TOOL_FAILURE"] = self.env["FAKE_CLAUDE_TOOL_RESULTS"]
+                    self.env["FAKE_REVIEW_CODEX_EMPTY"] = "1"
+                if name == "denied compound command then diff":
+                    self.env["FAKE_CLAUDE_DENIALS"] = json.dumps([{"tool_name": "Bash"}])
+                    # The denial happens first, then the agent reads successfully.
+                    self.env["FAKE_CLAUDE_TOOL_RESULTS"] = json.dumps(
+                        list(reversed(json.loads(self.env["FAKE_CLAUDE_TOOL_RESULTS"]))))
+                result, run = self.evidence_run(folder=self.base / name.replace(" ", "-"))
+                self.env.pop("FAKE_CLAUDE_DENIALS", None)
+                self.env.pop("FAKE_CLAUDE_TOOL_FAILURE", None)
+                self.env.pop("FAKE_REVIEW_CODEX_EMPTY", None)
+                self.assertEqual((result.returncode, run["status"]), (0, "complete") if status == "ok" else (1, "partial"))
+                self.assertEqual([f["status"] for f in run["finders"]], [status, status])
+                if name == "sandbox launch":
+                    self.assertEqual([f["findings"] for f in run["finders"]], [0, 0])
+                if name == "denied compound command then diff":
+                    self.assertEqual(run["finders"][1]["permission_denials"], 2)  # includes the JSON retry
+                if name == "no tool events":
+                    self.assertTrue(all(f["error"] == "the agent ran no tool that returned output" for f in run["finders"]))
+
+    def test_a_context_file_quoting_the_diff_does_not_prove_a_read(self):
+        self.brief.write_text(self.change_output())
+        self.tool_results([("cat .review-context/1-brief.md", self.brief.read_text())])
+        result, run = self.evidence_run("--context", str(self.brief))
+        self.assertEqual((result.returncode, run["status"]), (1, "partial"))
+        self.assertEqual(run["witness_kind"], "paths")
+        self.assertTrue(all(f["status"] == "unconfirmed" and f["read_evidence"]["hits"] == 0 for f in run["finders"]))
+
+    def test_binary_only_change_uses_path_witnesses(self):
+        self.git("-C", str(self.repo), "checkout", "-q", "main")
+        (self.repo / "payload.bin").write_bytes(b"\0binary payload")
+        self.commit_files()
+        self.git("-C", str(self.repo), "branch", "-f", "feature", "HEAD")
+        # Use the original commit as the base.
+        self.git("-C", str(self.repo), "checkout", "-q", "feature")
+        self.git("-C", str(self.repo), "branch", "-f", "main", "HEAD^")
+        self.tool_results([("git diff --name-only main HEAD", "payload.bin\n")])
+        result, run = self.evidence_run()
+        self.assertEqual((result.returncode, run["status"], run["witness_kind"]), (0, "complete", "paths"))
+        for finder in run["finders"]:
+            self.assertEqual((finder["status"], finder["read_evidence"]["hits"], finder["read_evidence"]["needed"]),
+                             ("ok", 1, 1))
+
+    def test_read_proof_can_arrive_in_the_retry_turn(self):
+        self.env["FAKE_PROOF_ON_RETRY"] = "1"
+        result, run = self.evidence_run()
+        self.assertEqual((result.returncode, run["status"]), (0, "complete"))
+        self.assertEqual([f["status"] for f in run["finders"]], ["ok", "ok"])
+        self.assertEqual([f["read_evidence"]["tool_results"] for f in run["finders"]], [1, 1])
+        self.assertEqual([a["turns"] for a in run["agents"]], [2, 2])
+
+    def test_unconfirmed_verifier_cannot_dismiss_a_finding(self):
+        self.env.update(FAKE_CLAUDE_TOOL_RESULTS="[]", FAKE_CLAUDE_FAILURE_ROLE="verifier")
+        result, run = self.run_tool("--finder", "codex:fake", "--verifier-family", "claude", "--verify-max", "2",
+                                    "--verify-min", "high", "--single-turn",
+                                    "--extra-findings", str(self.extra("Recalculate the result")))
+        check = next(g["verification"] for g in run["groups"] if g["members"][0]["finder"] == "x1")
+        self.assertEqual((result.returncode, run["status"], check["status"]), (1, "partial", "unconfirmed"))
+        self.assertNotIn("verdict", check)
+        report = (self.base / "run/report.md").read_text()
+        self.assertIn("**Check failed:** unconfirmed", report)
+        self.assertIn("0 not an issue", report)
+        self.assertNotIn("## Not an issue", report)
+        self.assertIn('"verdict": "NOT-AN-ISSUE"',
+                      (self.base / f"run/outputs/{check['verifier']}-2-claim.txt").read_text())
+
+    def test_verifier_combines_location_file_evidence_from_both_turns(self):
+        config = (self.repo / "config.py").read_text().splitlines()
+        self.env.update(FAKE_CLAUDE_FAILURE_ROLE="verifier", FAKE_REVIEW_CODEX_EMPTY="1",
+                        FAKE_CLAUDE_FIRST_PASS_TOOLS=json.dumps([dict(name="Read", output=config[0])]),
+                        FAKE_CLAUDE_TOOL_RESULTS=json.dumps([dict(name="Read", output="\n".join(config[1:]))]))
+        result, run = self.run_tool("--finder", "codex:fake", "--verifier-family", "claude", "--verify-max", "1",
+                                    "--extra-findings", str(self.extra("Recalculate the result")))
         group, = run["groups"]
         check = group["verification"]
-        for entry in (finder, check, *run["agents"]):
-            with self.subTest(family=family, entry=entry.get("name", entry.get("verifier"))):
-                self.assertEqual(entry["status"], "failed")
-                self.assertIn(reason, entry["error"])
-                self.assertNotIn("verdict", entry)
-        self.assertEqual(finder["findings"], 0)
-        self.assertEqual((result.returncode, run["status"]), (1, "partial"), result.stderr)
-        self.assertIn("Incomplete review.", result.stdout)
-        report = (self.base / "run/report.md").read_text()
-        self.assertIn("Incomplete review.", report)
-        self.assertIn("**failed:", report)
-        self.assertIn("**Check failed:**", report)
-        self.assertIn(reason, report)
+        self.assertEqual((result.returncode, run["status"], check["status"], check["verdict"]),
+                         (0, "complete", "ok", "NOT-AN-ISSUE"))
+        self.assertEqual(check["read_evidence"], {"hits": 3, "needed": 3, "tool_results": 2, "hint": None})
 
-    def test_codex_sandbox_launch_errors_fail_the_review(self):
-        reason = "bwrap: execvp /example/bin/codex: No such file or directory"
-        del self.env["REVIEW_VERIFY_CODEX_JOB"]
+    def test_error_text_alone_cannot_change_status(self):
+        diff = self.change_output()
+        for proven in (False, True):
+            statuses = []
+            for n, error in enumerate(("", "bwrap: execvp git: No such file", "Permission denied", diff)):
+                self.tool_results([("git diff", diff)] if proven else [], [("git show", error, 1)])
+                self.env["FAKE_CLAUDE_STDERR"] = error
+                result, run = self.evidence_run(folder=self.base / f"error-{proven}-{n}")
+                statuses.append((result.returncode, run["status"], [f["status"] for f in run["finders"]]))
+            expected = (0, "complete", ["ok", "ok"]) if proven else (1, "partial", ["unconfirmed", "unconfirmed"])
+            self.assertEqual(statuses, [expected] * len(statuses))
+
+    def test_codex_head_of_capped_output_is_still_evidence(self):
+        (self.repo / "wide.txt").write_text("".join(f"line {n:04}: " + "x" * 170 + "\n" for n in range(1000)))
+        self.commit_files()
+        output = self.change_output()
+        head, tail = 48 * 1024, 8 * 1024
+        self.assertGreater(len(output), head + tail)
+        self.env.pop("REVIEW_VERIFY_CODEX_JOB")
         self.env.update(CODEX_BIN=str(ROOT / "tests/fake-codex.py"), FAKE_CODEX=str(self.state),
                         CODEX_HOME=str(self.base / "codex-home"), ARESX_JOBS_DIR=str(self.base / "jobs"),
-                        FAKE_CODEX_REVIEW="1", FAKE_CODEX_COMMAND=json.dumps(
-                            dict(command="git log -1", status="failed", exitCode=1, aggregatedOutput=reason)))
-        self.assert_review_tool_failure("codex", reason, "luna")
+                        FAKE_CODEX_REVIEW="1")
+        result, run = self.run_tool("--finder", "codex:luna", "--finder", "claude:sonnet", "--verify-max", "0")
+        self.assertEqual((result.returncode, run["status"]), (0, "complete"))
+        self.assertEqual([f["status"] for f in run["finders"]], ["ok", "ok"])
+        events, = (self.base / "jobs").glob("*/events.jsonl")
+        command, = [row for line in events.read_text().splitlines() if (row := json.loads(line))["type"] == "command"]
+        self.assertEqual(command["output"], [output[:head], output[-tail:]])
+        self.assertNotIn("witnesses", run)
+        self.assertNotIn("line 0000:", (self.base / "run/report.json").read_text())
 
-    def test_claude_read_errors_fail_the_review(self):
-        reason = "EACCES: permission denied, open 'calc.py'"
-        self.env["FAKE_CLAUDE_TOOL_FAILURE"] = json.dumps(
-            dict(name="Read", input={"file_path": "calc.py"}, error=reason))
-        self.assert_review_tool_failure("claude", reason, "sonnet")
-
-    def test_claude_sandbox_launch_errors_fail_the_review(self):
-        reason = "bwrap: execvp /bin/bash: No such file or directory"
-        self.env["FAKE_CLAUDE_TOOL_FAILURE"] = json.dumps(
-            dict(name="Bash", input={"command": "git diff HEAD^"}, error=reason))
-        self.assert_review_tool_failure("claude", reason, "sonnet")
-
-    def test_findings_from_a_finder_with_tool_failure_are_still_verified(self):
+    def test_findings_from_an_unconfirmed_finder_are_still_verified(self):
         for family in ("codex", "claude"):
             with self.subTest(family=family):
                 if family == "codex":
@@ -859,7 +1024,7 @@ class PipelineTests(unittest.TestCase):
                                          "severity": "high", "locations": ["calc.py:3"]}]}))
                 else:
                     reason = "Read tool call denied"
-                    self.env.update(FAKE_BAD_SIBLING="1", FAKE_CLAUDE_FAILURE_ROLE="finder",
+                    self.env.update(FAKE_BAD_SIBLING="1", FAKE_CLAUDE_FAILURE_ROLE="finder", FAKE_CLAUDE_TOOL_RESULTS="[]",
                                     FAKE_CLAUDE_DENIALS=json.dumps([
                                         {"tool_name": "Read", "tool_use_id": "read",
                                          "tool_input": {"file_path": "calc.py"}}]))
@@ -869,7 +1034,7 @@ class PipelineTests(unittest.TestCase):
                                           "--verify-max", "1", "--single-turn", "--out", str(folder))
                 run = json.loads((folder / "report.json").read_text())
                 finder, = run["finders"]
-                self.assertEqual((result.returncode, run["status"], finder["status"]), (1, "partial", "failed"))
+                self.assertEqual((result.returncode, run["status"], finder["status"]), (1, "partial", "unconfirmed"))
                 self.assertIn(reason, finder["error"])
                 self.assertEqual(finder["findings"], 1)
                 group, = run["groups"]

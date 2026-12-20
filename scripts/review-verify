@@ -62,6 +62,8 @@ MAX_FINDINGS_PER_FINDER = 15
 TITLE_MAX = 200
 CLAIM_MAX = 1200
 SCOPE_MAX = 30000
+WITNESS_MAX = 500
+WITNESS_MIN_LENGTH = 12
 CONTEXT_DIR = ".review-context"  # external context files are copied into each worktree here
 GIT_READ = ("Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git blame:*)",
             "Bash(git grep:*)", "Bash(git ls-files:*)", "Bash(git status:*)")
@@ -73,19 +75,8 @@ CLAUDE_TOOL_CONFIG_ERROR = re.compile(
     r"\(sandbox\.failIfUnavailable\) and stopped being available)\b",
     re.IGNORECASE,
 )
-CLAUDE_TOOL_DENIAL = re.compile(r"\b(?:tool call (?:was )?denied|Claude requested permissions?)\b", re.IGNORECASE)
-COMMAND_LAUNCH_ERROR = re.compile(
-    r"^(?:bwrap|sandbox-exec|socat):|^(?:Error: )?Exit code (?:126|127)\b|\bcommand not found\s*$|"
-    r"\b(?:failed|unable) to (?:spawn|launch|execute)\b|\bspawn\b.*\b(?:ENOENT|EACCES|EPERM)\b|"
-    r"\bsandbox (?:is unavailable|denied execution|is required but failed to initialize)\b",
-    re.IGNORECASE,
-)
-READ_COMMAND = re.compile(r"""(?:^|[\s'"/])(?:git\s+(?:diff|log|show|blame|grep|ls-files|status)|"""
-                          r"cat|grep|rg|sed|head|tail)(?=\s|$)")
-ACCESS_ERROR = re.compile(r"\b(?:EACCES|EPERM):|\b(?:permission denied|access denied|operation not permitted)\b",
-                          re.IGNORECASE)
-GIT_REPOSITORY_ERROR = re.compile(r"^fatal: (?:not a git repository|detected dubious ownership|unable to read tree)\b",
-                                 re.IGNORECASE)
+CLAUDE_DENIAL_NOTICE = re.compile(r"\b(?:tool call (?:was )?denied|Claude requested permissions?)\b", re.IGNORECASE)
+CODEX_RELEASE = re.compile(r"\d+\.\d+\.\d+(?:[-+][\w.]+)*-(?:x86_64|aarch64)-unknown-linux-(?:musl|gnu)")
 
 
 class SetupError(Exception):
@@ -97,13 +88,7 @@ class ParseError(Exception):
 
 
 class AgentError(Exception):
-    pass
-
-
-class ToolError(AgentError):
-    """A tool failure in a turn that also returned an answer."""
-
-    def __init__(self, message, answer):
+    def __init__(self, message, answer=None):
         super().__init__(message)
         self.answer = answer
 
@@ -640,27 +625,62 @@ def toml_string(text):
     return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def codex_npm_bundle(launcher):
-    """Find the native bundle used by the official npm launcher on Linux."""
-    if launcher.parts[-4:] != ("@openai", "codex", "bin", "codex.js"):
-        return None
-    package = launcher.parent.parent
+def codex_install_folder_safe(folder):
+    """Keep account data out of an install grant, even in a nonstandard installation."""
+    homes = (Path.home().resolve() / ".codex", (Path.home() / ".codex").resolve(), Path(codex_side.home()))
+    if any(home.is_relative_to(folder) for home in homes):
+        return False
+    pending = [folder]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.name in ("auth.json", "config", "config.toml", "sessions"):
+                    return False
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+    return True
+
+
+def codex_npm_install(exe):
+    """Find the native executable or its npm platform package."""
     arch = platform.machine()
     platform_package = {"x86_64": "codex-linux-x64", "aarch64": "codex-linux-arm64"}.get(arch)
-    if not platform_package or not (package / "package.json").is_file():
-        return None
-    # The launcher resolves the platform dependency via Node's ancestor node_modules lookup.
-    # The dependency can be nested under @openai/codex or hoisted beside it.
-    for parent in launcher.parents:
-        dependency = parent / "node_modules" / "@openai" / platform_package
-        if parent.name != "node_modules" and (dependency / "package.json").is_file():
-            package = dependency
-            break
-    bundle = (package / "vendor" / f"{arch}-unknown-linux-musl").resolve()
-    binary = bundle / "bin/codex"
-    if binary.is_file() and binary.resolve().is_relative_to(bundle) and not Path.home().resolve().is_relative_to(bundle):
-        return bundle
-    return None
+    if not platform_package:
+        return exe
+    target = f"{arch}-unknown-linux-musl"
+    if exe.parts[-4:] == ("@openai", "codex", "bin", "codex.js"):
+        package = exe.parent.parent
+        if not (package / "package.json").is_file():
+            return exe
+        # Node looks for a platform dependency under the launcher or hoisted into an ancestor's node_modules.
+        for parent in exe.parents:
+            dependency = parent / "node_modules" / "@openai" / platform_package
+            if parent.name != "node_modules" and (dependency / "package.json").is_file():
+                package = dependency.resolve()
+                break
+        bundle = package / "vendor" / target
+        binary = bundle / "bin/codex"
+        if not binary.is_file():
+            return exe
+        exe = binary.resolve()
+        if bundle != bundle.resolve() or not exe.is_relative_to(bundle):
+            return exe
+    if exe.parts[-6:] == ("@openai", platform_package, "vendor", target, "bin", "codex"):
+        package = exe.parents[3]
+        if (package / "package.json").is_file() and codex_install_folder_safe(package):
+            return package
+    return exe
+
+
+def codex_install_path(exe):
+    try:
+        release = exe.parent.parent
+        if (exe.parent.name == "bin" and release.parent.name == "releases" and CODEX_RELEASE.fullmatch(release.name)
+                and codex_install_folder_safe(release)):
+            return release
+        return codex_npm_install(exe)
+    except (OSError, RuntimeError):  # unreadable metadata or a symlink loop
+        return exe
 
 
 def codex_permissions(role, worktree, temp, git_dirs):
@@ -676,14 +696,7 @@ def codex_permissions(role, worktree, temp, git_dirs):
         # relative to that path, so include the individual package, including its bin, resources and PATH.
         with suppress(processes.JobError):
             exe = Path(codex_side.binary()).resolve()
-            package = exe.parent.parent
-            if bundle := codex_npm_bundle(exe):
-                entries[str(bundle)] = "read"
-            elif (exe.parent.name == "bin" and (package / "codex-package.json").is_file()
-                  and not Path.home().resolve().is_relative_to(package)):
-                entries[str(package)] = "read"
-            else:
-                entries[str(exe)] = "read"
+            entries[str(codex_install_path(exe))] = "read"
     entries[str(worktree)] = "write" if role == "verifier" else "read"
     entries[str(worktree / ".git")] = "read"
     entries[str(Path(temp).resolve())] = "write"
@@ -824,6 +837,55 @@ class Runner:
                 self.log(f"{agent.record['name']}: stop failed: {error}")
 
 
+class ToolResults:
+    def __init__(self):
+        self.prompts = []
+        self.outputs = []
+        self.count = 0
+        self.hint = None
+
+    def note(self, hint):
+        if self.hint is None and hint.strip():
+            self.hint = clipped(" ".join(hint.splitlines()), 500)
+
+    def add(self, output, failed=False, detail=""):
+        parts = output if isinstance(output, list) else [output]
+        parts = [part for part in parts if isinstance(part, str) and part.strip()]
+        self.count += bool(parts)
+        if failed:
+            self.note(next(iter(parts), detail))
+        else:
+            self.outputs.extend(parts)
+
+    def evidence(self, witnesses):
+        eligible = [line for line in witnesses if not any(line in prompt for prompt in self.prompts)]
+        hits = sum(any(line in output for output in self.outputs) for line in eligible)
+        return {"hits": hits, "needed": min(3, len(eligible)), "tool_results": self.count, "hint": self.hint}
+
+
+def read_status(agent, witnesses):
+    evidence = agent.read_evidence(witnesses)
+    hits, needed, count, hint = (evidence[k] for k in ("hits", "needed", "tool_results", "hint"))
+    if needed and hits >= needed:
+        return dict(status="ok", error=None, read_evidence=evidence)
+    details = []
+    if not count:
+        message = "the agent ran no tool that returned output"
+    elif not hits:
+        message = "no tool result contained any of the change"
+        details.append(f"0 of {plural(count, 'result')}")
+    else:
+        message = "too little of the change appeared in tool results"
+        details.append(f"{hits} of {needed} witnesses needed")
+    if hint:
+        details.append(f"first failure: {hint}")
+    if details:
+        message += f" ({'; '.join(details)})"
+    if hint and "bwrap: execvp " in hint:
+        message += ". If Codex uses an unsupported launcher, point CODEX_BIN or PATH at the native Codex binary."
+    return dict(status="unconfirmed", error=message, read_evidence=evidence)
+
+
 class CodexAgent:
     """One codex-job job. The first ask starts it, later asks continue its thread."""
 
@@ -834,6 +896,7 @@ class CodexAgent:
                        "effort": spec.get("effort"), "id": self.label, "turns": 0, "started": now(),
                        "ended": None, "tokens": None, "cost_usd": None, "status": "running", "error": None}
         runner.agents.append(self.record)
+        self.tools = ToolResults()
         self.started = False  # a start was sent, so the job may exist
         self.confirmed = False  # codex-job confirmed the start
         # The agent's own temp folder (TMPDIR), as Claude agents have; its permission profile can write only there.
@@ -855,6 +918,7 @@ class CodexAgent:
         return result
 
     def ask(self, prompt, tag):
+        self.tools.prompts.append(prompt)
         name = self.record["name"]
         path = self.runner.write(f"prompts/{name}-{tag}.md", prompt)
         timeout = self.runner.args.timeout
@@ -893,20 +957,22 @@ class CodexAgent:
             raise AgentError(f"codex-job wait: {(result.stderr or result.stdout).strip()[-500:]}")
         if data.get("exit_code") == 3:
             raise AgentError(f"timed out after {timeout}s")
-        if data.get("exit_code") != 0:
-            raise AgentError(f"turn {data.get('state')}: {data.get('error') or 'no error message'}")
         text = Path(data["report"]).read_text() if data.get("report") else ""
         self.runner.write(f"outputs/{name}-{tag}.txt", text)
-        try:
-            self.check_tools()
-        except AgentError as error:
-            raise ToolError(str(error), text) from error
+        if data.get("exit_code") != 0:
+            raise AgentError(f"turn {data.get('state')}: {data.get('error') or 'no error message'}", text)
         return text
 
-    def check_tools(self):
-        result = self.call(["logs", self.label, "--json"], 60)
+    def read_evidence(self, witnesses):
+        # A fresh job belongs to just this agent, including all of its retries and first-pass turns.
+        try:
+            result = self.call(["logs", self.label, "--json"], 60)
+        except AgentError as error:
+            self.tools.note(str(error))
+            return self.tools.evidence(witnesses)
         if result.returncode:
-            raise AgentError(f"codex-job logs: {clipped(result.stderr or result.stdout, 500)}")
+            self.tools.note(f"codex-job logs: {result.stderr or result.stdout}")
+            return self.tools.evidence(witnesses)
         for line in result.stdout.split("\n"):
             if not line.strip():
                 continue
@@ -915,20 +981,17 @@ class CodexAgent:
                 if not isinstance(event, dict):
                     raise ValueError("expected an object")
             except ValueError as error:
-                raise AgentError(f"codex-job logs: {error}") from None
-            if event.get("turn") != self.record["turns"]:
+                self.tools.note(f"codex-job logs: {error}")
                 continue
             if event.get("type") == "command":
-                error = command_failure(event.get("command", ""), event.get("output") or "",
-                                        event.get("exit_code"), event.get("status"))
+                status = event.get("status")
+                if status == "declined":
+                    self.record["permission_denials"] = self.record.get("permission_denials", 0) + 1
+                failed = event.get("exit_code") != 0 or status not in (None, "completed")
+                self.tools.add(event.get("output"), failed, event.get("command", ""))
             elif event.get("type") == "error":
-                error = command_failure("", event.get("error") or "")
-            else:
-                continue
-            if error:
-                if "bwrap: execvp " in error:
-                    error += ". If Codex uses an unsupported launcher, point CODEX_BIN or PATH at the native Codex binary."
-                raise AgentError(error)
+                self.tools.note(event.get("error") or "")
+        return self.tools.evidence(witnesses)
 
     def exists(self):
         """Whether codex-job has a job by this label: an unconfirmed start may never have created it."""
@@ -955,7 +1018,7 @@ class CodexAgent:
     def cleanup(self, status):
         if not self.started:
             return
-        if status != "ok":  # a cancelled job may have started after the general stop; a failed wait may hang on
+        if status not in ("ok", "unconfirmed"):  # a cancelled start or a failed wait may leave a job alive
             try:
                 self.stop()
             except (AgentError, OSError, subprocess.TimeoutExpired) as stop_error:
@@ -976,66 +1039,29 @@ class CodexAgent:
             pass  # usage is reported as unknown
 
 
-def command_failure(command, output, code=None, status=None):
-    """Command infrastructure or read failures. Ordinary nonzero test and search results are review evidence."""
-    reads = READ_COMMAND.search(command)
-    for line in output.splitlines():
-        line = line.strip()
-        if COMMAND_LAUNCH_ERROR.search(line) or (reads and (ACCESS_ERROR.search(line) or GIT_REPOSITORY_ERROR.match(line))):
-            return f"Command failed: {clipped(line, 500)}"
-    if code in (126, 127) or status == "declined" or (status == "failed" and code is None):
-        detail = clipped(output, 500) if output.strip() else clipped(command, 500)
-        return f"Command could not run: {detail}"
-    return None
-
-
-def claude_read_in_worktree(use, worktree):
-    tool = use.get("name")
-    if tool not in ("Read", "Grep", "Glob"):
-        return False
-    inputs = use.get("input") or {}
-    path = inputs.get("file_path") if tool == "Read" else inputs.get("path")
-    return (worktree / (path or ".")).resolve().is_relative_to(worktree.resolve())
-
-
-def claude_turn_result(out, worktree):
-    """Read the final result and check tool diagnostics from the same headless turn."""
-    uses, result, failure = {}, None, None
+def claude_turn_result(out, tools):
+    """Read the final result and collect all tool results from this headless turn."""
+    result = None
     for line in out.split("\n"):
         if not line.strip():
             continue
         event = json.loads(line)
         if not isinstance(event, dict):
             raise ValueError("expected an event object")
-        kind = event.get("type")
-        if kind == "result":
+        if event.get("type") == "result":
             result = event
-        elif kind == "assistant":
-            for block in (event.get("message") or {}).get("content") or []:
-                if block.get("type") == "tool_use":
-                    uses[block["id"]] = block
-        elif kind == "user":
+        elif event.get("type") == "user":
             content = (event.get("message") or {}).get("content")
             for block in content if isinstance(content, list) else []:
                 if block.get("type") != "tool_result":
                     continue
-                use = uses.pop(block.get("tool_use_id"), {})
-                if failure or not block.get("is_error"):
-                    continue
                 output = block.get("content") or ""
                 if isinstance(output, list):
-                    output = "\n".join(part.get("text", "") for part in output if part.get("type") == "text")
-                if use.get("name") == "Bash":
-                    command = use["input"].get("command", "")
-                    failure = command_failure(command, output)
-                    if not failure and READ_COMMAND.search(command) and CLAUDE_TOOL_DENIAL.search(output):
-                        failure = f"Bash tool call denied: {clipped(output, 500)}"
-                elif (claude_read_in_worktree(use, worktree)
-                      and (ACCESS_ERROR.search(output) or CLAUDE_TOOL_DENIAL.search(output))):
-                    failure = f"{use['name']} failed: {clipped(output, 500)}"
+                    output = "\n".join(part.get("text") or "" for part in output if part.get("type") == "text")
+                tools.add(output, block.get("is_error"), "Claude returned an errored tool result")
     if result is None:
         raise ValueError("Claude did not emit a result")
-    return result, failure
+    return result
 
 
 class ClaudeAgent:
@@ -1052,6 +1078,7 @@ class ClaudeAgent:
                        "ended": None, "tokens": {"input": 0, "cached": 0, "output": 0}, "cost_usd": 0.0,
                        "status": "running", "error": None, "permission_denials": 0}
         runner.agents.append(self.record)
+        self.tools = ToolResults()
 
     def command(self):
         api = self.runner.args.claude_api
@@ -1103,6 +1130,7 @@ class ClaudeAgent:
         return env
 
     def ask(self, prompt, tag):
+        self.tools.prompts.append(prompt)
         lock = self.runner.claude_api_lock if self.runner.args.claude_api else nullcontext()
         # A long worktree path can make Bash fall back to the blocked shared temp dir.
         with lock, tempfile.TemporaryDirectory(prefix="rv-cl-", dir="/tmp") as scratch:
@@ -1144,11 +1172,10 @@ class ClaudeAgent:
         err = stderr.read_text(encoding="utf-8", errors="replace")
         config_error = next((clipped(line, 500) for line in err.splitlines()
                              if CLAUDE_TOOL_CONFIG_ERROR.search(line)), None)
-        config_error = config_error or command_failure("", err)
         if out is None:
             raise AgentError(config_error or f"timed out after {timeout}s")
         try:
-            data, tool_error = claude_turn_result(out, self.worktree)
+            data = claude_turn_result(out, self.tools)
         except ValueError:
             raise AgentError(config_error or f"exit {result['exit']}: {(err or out).strip()[-500:]}")
         usage = data.get("usage") or {}
@@ -1169,20 +1196,21 @@ class ClaudeAgent:
         # Prefer the structured list when present so stderr can't count the same call twice.
         denials = data.get("permission_denials") or []
         self.record["permission_denials"] += len(denials) or sum(
-            bool(CLAUDE_TOOL_DENIAL.search(line)) for line in err.splitlines())
-        if config_error or tool_error:
-            raise ToolError(config_error or tool_error, text)
-        for denial in denials:
-            tool, inputs = denial.get("tool_name"), denial.get("tool_input") or {}
-            if (claude_read_in_worktree({"name": tool, "input": inputs}, self.worktree)
-                    or (tool == "Bash" and READ_COMMAND.search(inputs.get("command", "")))):
-                detail = clipped(json.dumps(inputs, ensure_ascii=False), 500)
-                raise ToolError(f"{tool} tool call denied: {detail}", text)
+            bool(CLAUDE_DENIAL_NOTICE.search(line)) for line in err.splitlines())
+        if denials and self.tools.hint is None:
+            denial = denials[0]
+            detail = json.dumps(denial.get("tool_input") or {}, ensure_ascii=False)
+            self.tools.note(f"{denial.get('tool_name', 'Claude')} tool call denied: {detail}")
+        if config_error:
+            raise AgentError(config_error, text)
         if data.get("is_error") or data.get("subtype") != "success":
-            raise AgentError(f"{data.get('subtype') or 'error'}: {text.strip()[-500:]}")
+            raise AgentError(f"{data.get('subtype') or 'error'}: {text.strip()[-500:]}", text)
         if result["exit"]:
-            raise AgentError(f"exit {result['exit']}: {clipped(err or text, 500)}")
+            raise AgentError(f"exit {result['exit']}: {clipped(err or text, 500)}", text)
         return text
+
+    def read_evidence(self, witnesses):
+        return self.tools.evidence(witnesses)
 
     def stop(self):
         control = self.control
@@ -1262,12 +1290,13 @@ def run_finder(runner, finder, worktree):
                 remaining += ["First answer had malformed items the retry did not replace: " + "; ".join(problems)]
             findings += recovered
             problems = remaining
-        finder.update(status="ok", error=None)
-        runner.log(f"{name}: {len(findings)} findings" + (", some items dropped" if problems else ""))
+        finder.update(read_status(agent, runner.plan["witnesses"]))
+        runner.log(f"{name}: {len(findings)} findings" + (", some items dropped" if problems else "")
+                   + (f" · unconfirmed: {finder['error']}" if finder["status"] == "unconfirmed" else ""))
     except Cancelled:
         finder.update(status="cancelled", error="cancelled")
     except Exception as error:
-        if isinstance(error, ToolError):
+        if isinstance(error, AgentError) and error.answer:
             with suppress(ParseError):
                 reported, invalid = parse(error.answer)
                 findings += [item for item in reported if item not in findings]
@@ -1306,8 +1335,12 @@ def run_verifier(runner, group):
             prompt = verifier_claim_prompt(finding)
         verdict = ask_json(agent, prompt, lambda text, strict: parse_verdict(extract_json(text, "verdict"), strict),
                            "2-claim")
-        result.update(verdict, status="ok")
-        runner.log(f"{name}: {verdict['verdict']}")
+        result.update(read_status(agent, verifier_witnesses(plan, finding)))
+        if result["status"] == "ok":
+            result.update(verdict)
+            runner.log(f"{name}: {verdict['verdict']}")
+        else:
+            runner.log(f"{name}: unconfirmed: {result['error']}")
     except Cancelled:
         result.update(status="cancelled", error="cancelled")
     except Exception as error:
@@ -1492,6 +1525,72 @@ def load_extra(files):
     return extra
 
 
+def committed_blob(repo, head, path):
+    """Read the blob at head, following symlinks within the commit."""
+    try:
+        request = os.fsencode(f"{head}:{path}") + b"\0"
+    except UnicodeEncodeError:  # an invalid filename in a finding
+        return ""
+    result = git_result(repo, "cat-file", "--batch", "--follow-symlinks", "-z", input=request, text=False)
+    header, _, body = result.stdout.partition(b"\n")
+    fields = header.split()
+    if not result.returncode and len(fields) == 3 and fields[1] == b"blob" and fields[2].isdigit():
+        return body[:int(fields[2])].decode("utf-8", errors="replace")
+    return ""
+
+
+def diff_lines(diff):
+    in_hunk = False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith(("+", "-")):
+            yield line[1:].strip()
+
+
+def choose_witnesses(candidates, excluded, length_floor):
+    witnesses = set()
+    for line in candidates:
+        if len(line) >= length_floor and line not in witnesses and not any(line in text for text in excluded):
+            witnesses.add(line)
+            if len(witnesses) == WITNESS_MAX:
+                break
+    return witnesses
+
+
+def prepare_witnesses(plan):
+    repo, base, head = plan["git_common_dir"], plan["base"], plan["head"]
+    excluded = [plan["scope_text"], plan["history_text"], *(finder_prompt(plan, f) for f in plan["finders"])]
+    for item in plan["context"]:
+        if item["copy"]:
+            text = Path(item["copy"]).read_text(encoding="utf-8", errors="replace")
+        else:
+            text = committed_blob(repo, head, item["path"])
+        excluded.append(text)
+    diff = git_result(repo, "diff", "-U0", "--no-ext-diff", "--no-textconv", "--no-color", base, head, text=False)
+    if diff.returncode:
+        raise SetupError(f"git diff: {os.fsdecode(diff.stderr).strip() or diff.returncode}")
+    witnesses = choose_witnesses(diff_lines(diff.stdout.decode("utf-8", errors="replace")), excluded, WITNESS_MIN_LENGTH)
+    kind = "lines"
+    if not witnesses:
+        paths = git_result(repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, head, text=False)
+        if paths.returncode:
+            raise SetupError(f"git diff --name-only: {os.fsdecode(paths.stderr).strip() or paths.returncode}")
+        witnesses = choose_witnesses(os.fsdecode(paths.stdout).split("\0"), excluded, 1)
+        kind = "paths"
+    plan.update(witnesses=witnesses, witness_kind=kind, witness_exclusions=excluded)
+
+
+def verifier_witnesses(plan, finding):
+    paths = dict.fromkeys(loc["path"] for loc in finding["locations"])
+    lines = (line.strip() for path in paths
+             if not Path(path).is_absolute() and ".." not in Path(path).parts and "\0" not in path
+             for line in committed_blob(plan["git_common_dir"], plan["head"], path).split("\n"))
+    return plan["witnesses"] | choose_witnesses(lines, plan["witness_exclusions"], WITNESS_MIN_LENGTH)
+
+
 def prepare(args):
     if args.pr is not None and args.pr < 1:
         raise SetupError("--pr must be a positive pull request number")
@@ -1532,18 +1631,20 @@ def prepare(args):
         commits = git(checkout, "rev-list", "--count", f"{base}..{head}")
         shortstat = git(checkout, "diff", "--no-ext-diff", "--no-textconv", "--shortstat", base, head)
         source_git_dir = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        plan = {"repo": str(repo), "repo_name": repo.name, "what": what, "base": base, "head": head,
+                "git_common_dir": str(checkout), "source_git_dir": source_git_dir, "source_objects": str(objects),
+                "change": {"commits": int(commits), "shortstat": shortstat},
+                "folder": str(folder), "label_prefix": f"rv-{slug}-{now:%y%m%d-%H%M%S}-{uuid.uuid4().hex[:12]}",
+                "finders": finders, "builders": builders,
+                "scope_file": str(Path(args.scope).expanduser()) if args.scope else None,
+                "scope_text": scope_text, "history_file": str(Path(args.history).expanduser()) if args.history else None,
+                "history_text": history_text, "context": context, "extra": extra}
+        prepare_witnesses(plan)
     except BaseException:
         with suppress(OSError):
             shutil.rmtree(folder)
         raise
-    return {"repo": str(repo), "repo_name": repo.name, "what": what, "base": base, "head": head,
-            "git_common_dir": str(checkout), "source_git_dir": source_git_dir, "source_objects": str(objects),
-            "change": {"commits": int(commits), "shortstat": shortstat},
-            "folder": str(folder), "label_prefix": f"rv-{slug}-{now:%y%m%d-%H%M%S}-{uuid.uuid4().hex[:12]}",
-            "finders": finders, "builders": builders,
-            "scope_file": str(Path(args.scope).expanduser()) if args.scope else None,
-            "scope_text": scope_text, "history_file": str(Path(args.history).expanduser()) if args.history else None,
-            "history_text": history_text, "context": context, "extra": extra}
+    return plan
 
 
 def preflight(runner, uses_codex, uses_claude):
@@ -1589,7 +1690,7 @@ def finder_line(f, run):
         what = "open: anything that matters"
     added = " (added as the open finder)" if f.get("added_as_open") else ""
     status = "" if f.get("status") in (None, "ok") else f" · **{f['status']}: {f.get('error')}**"
-    count = f" · {plural(f['findings'], 'finding')}" if f.get("status") == "ok" or f["findings"] else ""
+    count = f" · {plural(f['findings'], 'finding')}" if f.get("status") in ("ok", "unconfirmed") or f["findings"] else ""
     if denials := f.get("permission_denials"):
         count += f" · {plural(denials, 'tool call')} denied"
     return f"- {f['name']} · {describe_agent(f)} · {what}{added}{count}{status}"
@@ -1638,6 +1739,8 @@ def item_lines(group, run):
         if v.get("other_issues"):
             lines.append("- **Also noticed nearby (not checked):**")
             lines += [f"  - {o}" for o in v["other_issues"]]
+    elif v.get("status") == "unconfirmed":
+        lines.append(f"- **Check failed:** unconfirmed: {v['error']}")
     elif v:
         lines.append(f"- **Check {v.get('status')}:** {v.get('error')}")
     else:
@@ -1736,6 +1839,8 @@ def build_report(run):
     lines.append(f"- Scope notes supplied in finder prompts only: {run.get('scope_file') or 'none'}")
     lines.append("- Context for finders and verifiers: "
                  + (", ".join(f"`{c['source']}`" for c in run["context"]) or "none"))
+    if run.get("witness_kind") == "paths":
+        lines.append("- Read evidence for the change uses changed paths.")
     lines.append("- Verifiers: a fresh agent per finding, "
                  + {"other": "of the other model family than its finder",
                     "codex": "all Codex", "claude": "all Claude"}[run["verifier_family"]]
@@ -1825,7 +1930,8 @@ def public_run(plan, args, runner, groups, status, weekly):
     finders = [dict(f, findings=len(f.get("findings") or [])) for f in plan["finders"]]
     return {"version": 1, "tool": "review-verify", "status": status, "repo": plan["repo"],
             "repo_name": plan["repo_name"], "what": plan["what"], "base": plan["base"], "head": plan["head"],
-            "change": plan["change"], "folder": plan["folder"], "finders": finders, "builders": plan["builders"],
+            "change": plan["change"], "witness_kind": plan["witness_kind"],
+            "folder": plan["folder"], "finders": finders, "builders": plan["builders"],
             "scope_file": plan["scope_file"],
             "context": [{"path": c["path"], "source": c["source"]} for c in plan["context"]],
             "extra": [{"name": e["name"], "file": e["file"], "source": e["source"], "family": e["family"],

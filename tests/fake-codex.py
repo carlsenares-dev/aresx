@@ -66,6 +66,13 @@ def commands():
     role = os.environ.get("FAKE_CODEX_COMMAND_ROLE")
     if "FAKE_CODEX_COMMAND" not in os.environ or (
             role and role != ("finder" if Path.cwd().name == "finders" else "verifier")):
+        if os.environ.get("FAKE_CODEX_REVIEW"):
+            output = subprocess.check_output(["git", "diff", "main", "HEAD"], text=True)
+            events = [dict(command, command="git diff main HEAD", status="completed", aggregatedOutput=output)]
+            if Path.cwd().name != "finders" and Path("config.py").is_file():
+                events.append(dict(command, command="cat config.py", status="completed",
+                                   aggregatedOutput=Path("config.py").read_text()))
+            return events
         return [command]
     changes = json.loads(os.environ["FAKE_CODEX_COMMAND"])
     return [dict(command, **change) for change in (changes if isinstance(changes, list) else [changes])]

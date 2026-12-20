@@ -393,8 +393,16 @@ Codex: docs-pass completed. Its report lists the four files it changed.
   folders, their temp folder, the folders on PATH and the system folders Codex's `:minimal` set holds. For a `bin`
   or `sbin` folder on PATH outside your home folder, that includes the folder above it with everything in it
   (`/opt/tool` for `/opt/tool/bin`), since programs load their libraries from there.
+  On Linux the profile also grants the resolved Codex executable, its standalone `releases/<version>-<target>`
+  folder, or its npm platform package. The install grant excludes folders containing a Codex home, sign-in files,
+  configuration or sessions. If Bubblewrap cannot re-execute Codex (`bwrap: execvp`), point `CODEX_BIN` or `PATH`
+  at the native Codex binary.
   Each Codex agent's job stops itself 5 minutes after the turn's `--timeout` if the review is gone.
   Use a new path when you give `--out`.
+- A finder or verifier is **unconfirmed** if its successful tool results across all turns show too little of the
+  reviewed change. An unconfirmed finder still sends findings for verification, and an unconfirmed verifier's
+  check fails. Either makes the review incomplete (exit 1). Tool denials and command errors are informational.
+  Codex review job logs include bounded command output, which can contain repository content.
 - This is a side project.
 
 ## Known limits
