@@ -122,7 +122,7 @@ class Trace:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{self.server.server_port}"
         env = dict(PATH=os.environ["PATH"], HOME=str(self.base / "home"), CLAUDE_CONFIG_DIR=str(self.base / "config"),
-                   ANTHROPIC_API_KEY="sk-ant-api03-trace-test", ANTHROPIC_BASE_URL=url,
+                   ANTHROPIC_API_KEY="fake-anthropic-key-trace-test", ANTHROPIC_BASE_URL=url,
                    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", HTTP_PROXY=url, HTTPS_PROXY=url,
                    NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
         self.session = str(uuid.uuid4())

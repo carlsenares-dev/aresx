@@ -23,7 +23,7 @@ from test_review_verify_integration import MessagesAPI, bash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CLAUDE = shutil.which("claude")
-FAKE_KEY = "sk-ant-api03-claude-job-test"
+FAKE_KEY = "fake-anthropic-key-claude-job-test"
 
 
 def unsandboxed(command):
