@@ -59,9 +59,28 @@ def fork_sleepers():
         os.execve("/bin/sleep", ["sleep", "120"], {})
 
 
+def commands():
+    """The turn's command events. FAKE_CODEX_COMMAND changes the default one, or is a list of several; with
+    FAKE_CODEX_COMMAND_ROLE (finder or verifier) only in that kind of review worktree."""
+    command = dict(type="commandExecution", command="echo fixture", exitCode=0)
+    role = os.environ.get("FAKE_CODEX_COMMAND_ROLE")
+    if "FAKE_CODEX_COMMAND" not in os.environ or (
+            role and role != ("finder" if Path.cwd().name == "finders" else "verifier")):
+        if os.environ.get("FAKE_CODEX_REVIEW"):
+            output = subprocess.check_output(["git", "diff", "main", "HEAD"], text=True)
+            events = [dict(command, command="git diff main HEAD", status="completed", aggregatedOutput=output)]
+            if Path.cwd().name != "finders" and Path("config.py").is_file():
+                events.append(dict(command, command="cat config.py", status="completed",
+                                   aggregatedOutput=Path("config.py").read_text()))
+            return events
+        return [command]
+    changes = json.loads(os.environ["FAKE_CODEX_COMMAND"])
+    return [dict(command, **change) for change in (changes if isinstance(changes, list) else [changes])]
+
+
 def complete(text, outcome):
     global turn
-    for item in (dict(type="commandExecution", command="echo fixture", exitCode=0),
+    for item in (*commands(),
                  dict(type="fileChange", changes=[dict(path="sample.txt")]),
                  dict(type="agentMessage", phase="final_answer", text=text)):
         notify("item/completed", threadId=thread, turnId=turn, item=item)
@@ -170,6 +189,9 @@ for line in sys.stdin:
             fork_sleepers()
         if text.startswith("finish") or text == "fail":
             end = text
+        if "FAKE_CODEX_REVIEW" in os.environ:
+            end = (os.environ.get("FAKE_CODEX_FINDINGS", '{"findings": []}') if Path.cwd().name == "finders"
+                   else '{"verdict": "UNSURE", "summary": "It could go either way."}')
     elif method == "turn/steer":
         assert p["expectedTurnId"] == turn
         result = {"turnId": turn}

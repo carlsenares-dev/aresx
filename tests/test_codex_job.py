@@ -89,6 +89,60 @@ class Jobs(unittest.TestCase):
         self.assertEqual(job["state"], "starting")
         self.assertEqual(job["requests"][0]["state"], "queued")
 
+    def test_logs_escape_controls_and_shorten_only_plain_output(self):
+        self.start("--prompt", "finish", "--wait")
+        controls = "café\x1b[2J\r\n\x07\x9b31m\u202e"
+        rows = [dict(time="now", type="command", command="echo " + controls, output=output, exit_code=0)
+                for output in (controls, "head" + "x" * 5000, ["head" + "x" * 5000, "tail" * 1000])]
+        with (self.job / "events.jsonl").open("a") as log:
+            for row in rows:
+                print(json.dumps(row), file=log)
+        plain = self.cli("logs", "sample", "--tail", "3", "--follow")
+        self.assertEqual(len(plain.splitlines()), 3)
+        self.assertTrue(all(c.isprintable() or c == "\n" for c in plain))
+        self.assertIn("café", plain)
+        for line in plain.splitlines()[1:]:
+            self.assertIn("head", line)
+            self.assertIn("truncated", line)
+            self.assertLess(len(line), 500)
+        raw = self.cli("logs", "sample", "--tail", "3", "--json")
+        self.assertTrue(all(c.isprintable() or c == "\n" for c in raw))
+        self.assertEqual([json.loads(line) for line in raw.splitlines()], rows)
+
+    def test_report_and_status_escape_controls_without_losing_json_values(self):
+        message = "finish café\n\tanswer\x1b[2J\x07\x9b31m\x7f\rnext"
+        self.start("--prompt", message, "--wait")
+        with self.subTest(view="plain report"):
+            self.assertEqual(self.cli("report", "sample"),
+                             "finish café\n\tanswer" + r"\x1b[2J\x07\x9b31m\x7f\rnext" + "\n")
+        for args in (("status", "sample"), ("status", "sample", "--json"), ("report", "sample", "--json")):
+            with self.subTest(view=args):
+                raw = self.cli(*args)
+                self.assertTrue(all(c.isprintable() or c == "\n" for c in raw))
+                data = json.loads(raw)
+                if args[0] == "report":
+                    self.assertEqual(data["text"], message + "\n")
+                else:
+                    self.assertEqual(data["messages"][0]["text"], message)
+
+    def test_readme_explains_review_log_retention_and_pruning(self):
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        for phrase in ("job store", "review folder", "84 days", "codex-job prune --dry-run", "`codex-job prune`"):
+            self.assertIn(phrase, readme.partition("## Settings and limits")[2].partition("## Known limits")[0])
+
+    def test_job_launchers_explain_windows_support(self):
+        for name in ("codex-job", "claude-job"):
+            with self.subTest(name=name):
+                result = subprocess.run([sys.executable, "-c",
+                                         "import runpy, sys; sys.platform = 'win32'; runpy.run_path(sys.argv[1])",
+                                         str(ROOT / "scripts" / name)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                expected = f"{name} supports macOS and Linux. On Windows, run it inside WSL2."
+                self.assertEqual(result.stderr.strip(), expected)
+                help_text = subprocess.check_output([sys.executable, str(ROOT / "scripts" / name), "--help"],
+                                                    text=True, env=self.env)
+                self.assertIn("On Windows, run it inside WSL2.", " ".join(help_text.split()))
+
     def test_start_brief_steer_queue_wait_and_accounting(self):
         file = self.work / "brief"
         raw = "Review the café.\r\n".encode()

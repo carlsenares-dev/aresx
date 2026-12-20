@@ -10,7 +10,7 @@ Produces one report of checked results. Python 3.9+, standard library.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import concurrent.futures as cf
 from contextlib import ExitStack, nullcontext, suppress
 import datetime as dt
@@ -19,6 +19,7 @@ import glob
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -31,7 +32,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from aresx import claude as claude_side, processes, reviews, store
+from aresx import claude as claude_side, codex as codex_side, processes, reviews, store, terminal
 
 KINDS = ("bug", "security", "performance", "design", "tests", "docs", "maintainability", "other")
 KIND_ALIASES = {"correctness": "bug", "logic": "bug", "error-handling": "bug", "race": "bug", "perf": "performance",
@@ -53,7 +54,7 @@ DEFAULT_OPEN_FINDER = DEFAULT_FINDERS[0]
 # Leave 60 seconds beyond aresx.cli.STARTUP_ACK_TIMEOUT for CLI setup and exit.
 CODEX_JOB_START_TIMEOUT = 480
 # The Codex permission profile review agents run under, defined by -c overrides on each job.
-CODEX_PROFILE = "aresx-review"
+CODEX_PROFILE = codex_side.REVIEW_PROFILE
 # A Codex job ends itself this long after a turn's --timeout, in case this runner died and cannot stop it.
 CODEX_TIME_LIMIT_MARGIN = 300
 BUILDER_WORD = re.compile(r"[a-z0-9][a-z0-9._-]{0,59}")
@@ -61,6 +62,10 @@ MAX_FINDINGS_PER_FINDER = 15
 TITLE_MAX = 200
 CLAIM_MAX = 1200
 SCOPE_MAX = 30000
+WITNESS_MAX = 500
+WITNESS_MIN_LENGTH = 12
+# Keep the start of long lines small enough for truncated Read results and Codex log slices.
+WITNESS_MAX_LENGTH = 500
 CONTEXT_DIR = ".review-context"  # external context files are copied into each worktree here
 GIT_READ = ("Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git blame:*)",
             "Bash(git grep:*)", "Bash(git ls-files:*)", "Bash(git status:*)")
@@ -72,7 +77,8 @@ CLAUDE_TOOL_CONFIG_ERROR = re.compile(
     r"\(sandbox\.failIfUnavailable\) and stopped being available)\b",
     re.IGNORECASE,
 )
-CLAUDE_TOOL_DENIAL = re.compile(r"\btool call (?:was )?denied\b", re.IGNORECASE)
+CLAUDE_DENIAL_NOTICE = re.compile(r"\b(?:tool call (?:was )?denied|Claude requested permissions?)\b", re.IGNORECASE)
+CODEX_RELEASE = re.compile(r"\d+\.\d+\.\d+(?:[-+][\w.]+)*-(?:x86_64|aarch64)-unknown-linux-(?:musl|gnu)")
 
 
 class SetupError(Exception):
@@ -84,7 +90,9 @@ class ParseError(Exception):
 
 
 class AgentError(Exception):
-    pass
+    def __init__(self, message, answer=None):
+        super().__init__(message)
+        self.answer = answer
 
 
 class Cancelled(Exception):
@@ -619,7 +627,90 @@ def toml_string(text):
     return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def codex_permissions(role, worktree, temp, git_dirs):
+def codex_install_folder_safe(folder):
+    """Keep account data out of an install grant, even in a nonstandard installation."""
+    homes = (Path.home().resolve() / ".codex", (Path.home() / ".codex").resolve(), Path(codex_side.home()))
+    if any(home.is_relative_to(folder) for home in homes):
+        return False
+    pending = [folder]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.name in ("auth.json", "config", "config.toml", "sessions"):
+                    return False
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+    return True
+
+
+def codex_npm_install(exe):
+    """Find the native executable or its npm platform package."""
+    arch = platform.machine()
+    platform_package = {"x86_64": "codex-linux-x64", "aarch64": "codex-linux-arm64"}.get(arch)
+    if not platform_package:
+        return exe
+    target = f"{arch}-unknown-linux-musl"
+    if exe.parts[-4:] == ("@openai", "codex", "bin", "codex.js"):
+        package = exe.parent.parent
+        if not (package / "package.json").is_file():
+            return exe
+        # Node looks for a platform dependency under the launcher or hoisted into an ancestor's node_modules.
+        for parent in exe.parents:
+            dependency = parent / "node_modules" / "@openai" / platform_package
+            if parent.name != "node_modules" and (dependency / "package.json").is_file():
+                package = dependency.resolve()
+                break
+        bundle = package / "vendor" / target
+        binary = bundle / "bin/codex"
+        if not binary.is_file():
+            return exe
+        exe = binary.resolve()
+        if bundle != bundle.resolve() or not exe.is_relative_to(bundle):
+            return exe
+    if exe.parts[-6:] == ("@openai", platform_package, "vendor", target, "bin", "codex"):
+        package = exe.parents[3]
+        if (package / "package.json").is_file() and codex_install_folder_safe(package):
+            return package
+    return exe
+
+
+def codex_install_path(exe):
+    try:
+        release = exe.parent.parent
+        if (exe.parent.name == "bin" and release.parent.name == "releases" and CODEX_RELEASE.fullmatch(release.name)
+                and codex_install_folder_safe(release)):
+            return release
+        return codex_npm_install(exe)
+    except (OSError, RuntimeError):  # unreadable metadata or a symlink loop
+        return exe
+
+
+def codex_review_install():
+    with suppress(processes.JobError, OSError, RuntimeError):
+        exe = Path(codex_side.binary()).resolve()
+        return exe, None if processes.MAC else codex_install_path(exe)
+    return None, None
+
+
+def codex_reexec_hint(hint, exe, install):
+    prefix = "bwrap: execvp "
+    for line in (hint or "").splitlines():
+        line = line.lstrip()
+        if not line.startswith(prefix):
+            continue
+        target = line[len(prefix):].rsplit(": ", 1)[0]
+        if not os.path.isabs(target):
+            continue
+        with suppress(OSError, RuntimeError, ValueError):
+            path = Path(target).resolve()
+            if path == exe:
+                return True
+            if install and (install in path.parents if install.is_dir() else path == install):
+                return True
+    return False
+
+
+def codex_permissions(role, worktree, temp, git_dirs, *, installation=None):
     """-c overrides that run a Codex review agent under its own permission profile. Codex's -s modes limit only
     writes; this limits reads as well: the worktree (where the context files are copied too), git's folders, the
     agent's own temp folder, the folders on PATH and the system folders Codex's `:minimal` set holds. Only a
@@ -627,6 +718,12 @@ def codex_permissions(role, worktree, temp, git_dirs):
     worktree = Path(worktree).resolve()
     entries = {":minimal": "read", **dict.fromkeys(tool_folders(), "read"),
                **{str(Path(p).resolve()): "read" for p in git_dirs}}
+    if not processes.MAC:
+        # Bubblewrap re-executes Codex by its real path. Standalone packages keep helper binaries and rg
+        # relative to that path, so include the individual package, including its bin, resources and PATH.
+        _, grant = installation if installation is not None else codex_review_install()
+        if grant:
+            entries[str(grant)] = "read"
     entries[str(worktree)] = "write" if role == "verifier" else "read"
     entries[str(worktree / ".git")] = "read"
     entries[str(Path(temp).resolve())] = "write"
@@ -657,6 +754,7 @@ class Runner:
         self.progress_told = False  # whether the record's failure was said
 
     def log(self, message):
+        message = terminal.escape(message)
         line = f"{dt.datetime.now().strftime('%H:%M:%S')} {message}"
         with suppress(OSError):  # the terminal may be gone (SIGHUP); the log file still gets the line
             print(line, file=sys.stderr, flush=True)
@@ -671,7 +769,7 @@ class Runner:
         except Exception as error:  # the record is a display extra: the review goes on without it
             self.progress, self.progress_told = None, True
             with suppress(Exception):
-                print(f"review-verify: job displays won't show this review: {error!r}", file=sys.stderr)
+                terminal.print_line(f"review-verify: job displays won't show this review: {error!r}", file=sys.stderr)
 
     def publish(self, **changes):
         """Update the review's record for job displays; the first failure to write it is said once. No failure
@@ -682,7 +780,8 @@ class Runner:
             self.progress.update(**changes)
             if self.progress.error and not self.progress_told:
                 self.progress_told = True
-                print(f"review-verify: job displays won't show this review: {self.progress.error}", file=sys.stderr)
+                terminal.print_line(f"review-verify: job displays won't show this review: {self.progress.error}",
+                                    file=sys.stderr)
         except Exception:
             self.progress_told = True
 
@@ -694,7 +793,7 @@ class Runner:
 
     def save(self, name, data):
         """An agent's result on disk as soon as it ends, so a later crash or timeout loses nothing."""
-        self.write(f"agents/{name}.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        self.write(f"agents/{name}.json", json.dumps(data, indent=2) + "\n")
 
     @staticmethod
     def turn_markers():
@@ -767,6 +866,67 @@ class Runner:
                 self.log(f"{agent.record['name']}: stop failed: {error}")
 
 
+class ToolResults:
+    def __init__(self):
+        self.prompts = []
+        self.outputs = []
+        self.count = 0
+        self.hint = None
+
+    def note(self, hint):
+        if self.hint is None and hint.strip():
+            self.hint = hint
+
+    def add(self, output, failed=False, detail="", *, turn=None):
+        parts = output if isinstance(output, list) else [output]
+        parts = [part for part in parts if isinstance(part, str) and part.strip()]
+        self.count += bool(parts)
+        if failed:
+            self.note(next(iter(parts), detail))
+        else:
+            # Claude streams results during ask. Codex replays numbered turns from the job log.
+            if type(turn) is not int or not 1 <= turn <= len(self.prompts):
+                turn = len(self.prompts)
+            self.outputs.extend((turn, part) for part in parts)
+
+    def evidence(self, witnesses):
+        # Fix the threshold at the first prompt. A later quote can neither erase a hit
+        # nor lower the number of hits required to turn an earlier miss into proof.
+        eligible = [line for line in witnesses if not self.prompts or line not in self.prompts[0]]
+        hits = 0
+        for line in eligible:
+            quoted = next((n for n, prompt in enumerate(self.prompts, 1) if line in prompt), len(self.prompts) + 1)
+            if any(turn < quoted and line in output for turn, output in self.outputs):
+                hits += 1
+        hint = clipped(terminal.escape(self.hint), 500) if self.hint else None
+        return {"hits": hits, "needed": min(3, len(eligible)), "tool_results": self.count, "hint": hint}
+
+
+def read_status(agent, witnesses):
+    evidence = agent.read_evidence(witnesses)
+    hits, needed, count, hint = (evidence[k] for k in ("hits", "needed", "tool_results", "hint"))
+    if needed and hits >= needed:
+        return dict(status="ok", error=None, read_evidence=evidence)
+    details = []
+    if not needed:
+        message = "no usable witnesses remain after excluding supplied text and prompts"
+    elif not count:
+        message = "the agent ran no tool that returned output"
+    elif not hits:
+        message = "no successful tool result contained any of the change"
+        details.append(f"0 of {plural(count, 'result')}")
+    else:
+        message = "too little of the change appeared in tool results"
+        details.append(f"{hits} of {needed} witnesses needed")
+    if hint:
+        details.append(f"first failure: {hint}")
+    if details:
+        message += f" ({'; '.join(details)})"
+    if isinstance(agent, CodexAgent) and codex_reexec_hint(agent.tools.hint, *agent.installation):
+        message += ". If Codex uses an unsupported launcher, point CODEX_BIN or PATH at the native Codex binary."
+    return dict(status="unconfirmed", error=message, read_evidence=evidence)
+
+
 class CodexAgent:
     """One codex-job job. The first ask starts it, later asks continue its thread."""
 
@@ -777,6 +937,8 @@ class CodexAgent:
                        "effort": spec.get("effort"), "id": self.label, "turns": 0, "started": now(),
                        "ended": None, "tokens": None, "cost_usd": None, "status": "running", "error": None}
         runner.agents.append(self.record)
+        self.tools = ToolResults()
+        self.installation = codex_review_install()
         self.started = False  # a start was sent, so the job may exist
         self.confirmed = False  # codex-job confirmed the start
         # The agent's own temp folder (TMPDIR), as Claude agents have; its permission profile can write only there.
@@ -790,7 +952,7 @@ class CodexAgent:
         self.runner.check_cancel()
         try:
             result = subprocess.run([*self.runner.codex_job, *args], capture_output=True, text=True, timeout=timeout,
-                                    env=self.environment())
+                                    env=self.environment(), umask=processes.agent_umask)
         except subprocess.TimeoutExpired:
             raise AgentError(f"codex-job {args[0]} did not answer within {timeout}s")
         except OSError as error:
@@ -798,6 +960,7 @@ class CodexAgent:
         return result
 
     def ask(self, prompt, tag):
+        self.tools.prompts.append(prompt)
         name = self.record["name"]
         path = self.runner.write(f"prompts/{name}-{tag}.md", prompt)
         timeout = self.runner.args.timeout
@@ -806,7 +969,8 @@ class CodexAgent:
             plan = self.runner.plan
             args = ["start", self.label, "-C", str(self.worktree), "-m", self.record["model"], "--brief", str(path),
                     *limit, *codex_permissions(self.role, self.worktree, self.temp,
-                                               [plan["git_common_dir"], plan["source_objects"]])]
+                                               [plan["git_common_dir"], plan["source_objects"]],
+                                               installation=self.installation)]
             if self.record["effort"]:
                 args += ["--effort", self.record["effort"]]
             if self.runner.args.lead:
@@ -836,11 +1000,41 @@ class CodexAgent:
             raise AgentError(f"codex-job wait: {(result.stderr or result.stdout).strip()[-500:]}")
         if data.get("exit_code") == 3:
             raise AgentError(f"timed out after {timeout}s")
-        if data.get("exit_code") != 0:
-            raise AgentError(f"turn {data.get('state')}: {data.get('error') or 'no error message'}")
         text = Path(data["report"]).read_text() if data.get("report") else ""
         self.runner.write(f"outputs/{name}-{tag}.txt", text)
+        if data.get("exit_code") != 0:
+            raise AgentError(f"turn {data.get('state')}: {data.get('error') or 'no error message'}", text)
         return text
+
+    def read_evidence(self, witnesses):
+        # A fresh job belongs to just this agent, including all of its retries and first-pass turns.
+        try:
+            result = self.call(["logs", self.label, "--json"], 60)
+        except AgentError as error:
+            self.tools.note(str(error))
+            return self.tools.evidence(witnesses)
+        if result.returncode:
+            self.tools.note(f"codex-job logs: {result.stderr or result.stdout}")
+            return self.tools.evidence(witnesses)
+        for line in result.stdout.split("\n"):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError("expected an object")
+            except ValueError as error:
+                self.tools.note(f"codex-job logs: {error}")
+                continue
+            if event.get("type") == "command":
+                status = event.get("status")
+                if status == "declined":
+                    self.record["permission_denials"] = self.record.get("permission_denials", 0) + 1
+                failed = event.get("exit_code") != 0 or status not in (None, "completed")
+                self.tools.add(event.get("output"), failed, event.get("command", ""), turn=event.get("turn"))
+            elif event.get("type") == "error":
+                self.tools.note(event.get("error") or "")
+        return self.tools.evidence(witnesses)
 
     def exists(self):
         """Whether codex-job has a job by this label: an unconfirmed start may never have created it."""
@@ -867,7 +1061,7 @@ class CodexAgent:
     def cleanup(self, status):
         if not self.started:
             return
-        if status != "ok":  # a cancelled job may have started after the general stop; a failed wait may hang on
+        if status not in ("ok", "unconfirmed"):  # a cancelled start or a failed wait may leave a job alive
             try:
                 self.stop()
             except (AgentError, OSError, subprocess.TimeoutExpired) as stop_error:
@@ -888,6 +1082,31 @@ class CodexAgent:
             pass  # usage is reported as unknown
 
 
+def claude_turn_result(out, tools):
+    """Read the final result and collect all tool results from this headless turn."""
+    result = None
+    for line in out.split("\n"):
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if not isinstance(event, dict):
+            raise ValueError("expected an event object")
+        if event.get("type") == "result":
+            result = event
+        elif event.get("type") == "user":
+            content = (event.get("message") or {}).get("content")
+            for block in content if isinstance(content, list) else []:
+                if block.get("type") != "tool_result":
+                    continue
+                output = block.get("content") or ""
+                if isinstance(output, list):
+                    output = "\n".join(part.get("text") or "" for part in output if part.get("type") == "text")
+                tools.add(output, block.get("is_error"), "Claude returned an errored tool result")
+    if result is None:
+        raise ValueError("Claude did not emit a result")
+    return result
+
+
 class ClaudeAgent:
     """One headless Claude Code session. The first ask creates it, later asks resume it."""
 
@@ -902,13 +1121,14 @@ class ClaudeAgent:
                        "ended": None, "tokens": {"input": 0, "cached": 0, "output": 0}, "cost_usd": 0.0,
                        "status": "running", "error": None, "permission_denials": 0}
         runner.agents.append(self.record)
+        self.tools = ToolResults()
 
     def command(self):
         api = self.runner.args.claude_api
         # Subprocess scrubbing forces default mode. Explicit allowances work in that mode, and with no one to answer
         # prompts (--permission-prompts none) anything else is refused.
         cmd = [self.runner.claude_api if api else self.runner.claude, "-p", "--bare" if api else "--safe-mode",
-               "--setting-sources", "", "--model", self.record["model"], "--output-format", "json",
+               "--setting-sources", "", "--model", self.record["model"], "--output-format", "stream-json", "--verbose",
                "--permission-mode", "default", "--permission-prompts", "none",
                "--name", f"review-verify {self.runner.folder.name}/{self.record['name']}"]
         if self.record["effort"]:
@@ -953,6 +1173,7 @@ class ClaudeAgent:
         return env
 
     def ask(self, prompt, tag):
+        self.tools.prompts.append(prompt)
         lock = self.runner.claude_api_lock if self.runner.args.claude_api else nullcontext()
         # A long worktree path can make Bash fall back to the blocked shared temp dir.
         with lock, tempfile.TemporaryDirectory(prefix="rv-cl-", dir="/tmp") as scratch:
@@ -997,9 +1218,7 @@ class ClaudeAgent:
         if out is None:
             raise AgentError(config_error or f"timed out after {timeout}s")
         try:
-            data = json.loads(out)
-            if not isinstance(data, dict):
-                raise ValueError("expected an object")
+            data = claude_turn_result(out, self.tools)
         except ValueError:
             raise AgentError(config_error or f"exit {result['exit']}: {(err or out).strip()[-500:]}")
         usage = data.get("usage") or {}
@@ -1020,12 +1239,21 @@ class ClaudeAgent:
         # Prefer the structured list when present so stderr can't count the same call twice.
         denials = data.get("permission_denials") or []
         self.record["permission_denials"] += len(denials) or sum(
-            bool(CLAUDE_TOOL_DENIAL.search(line)) for line in err.splitlines())
+            bool(CLAUDE_DENIAL_NOTICE.search(line)) for line in err.splitlines())
+        if denials and self.tools.hint is None:
+            denial = denials[0]
+            detail = json.dumps(denial.get("tool_input") or {}, ensure_ascii=False)
+            self.tools.note(f"{denial.get('tool_name', 'Claude')} tool call denied: {detail}")
         if config_error:
-            raise AgentError(config_error)
+            raise AgentError(config_error, text)
         if data.get("is_error") or data.get("subtype") != "success":
-            raise AgentError(f"{data.get('subtype') or 'error'}: {text.strip()[-500:]}")
+            raise AgentError(f"{data.get('subtype') or 'error'}: {text.strip()[-500:]}", text)
+        if result["exit"]:
+            raise AgentError(f"exit {result['exit']}: {clipped(err or text, 500)}", text)
         return text
+
+    def read_evidence(self, witnesses):
+        return self.tools.evidence(witnesses)
 
     def stop(self):
         control = self.control
@@ -1105,11 +1333,17 @@ def run_finder(runner, finder, worktree):
                 remaining += ["First answer had malformed items the retry did not replace: " + "; ".join(problems)]
             findings += recovered
             problems = remaining
-        finder.update(status="ok", error=None)
-        runner.log(f"{name}: {len(findings)} findings" + (", some items dropped" if problems else ""))
+        finder.update(read_status(agent, change_witnesses(runner.plan, prompt)))
+        runner.log(f"{name}: {len(findings)} findings" + (", some items dropped" if problems else "")
+                   + (f" · unconfirmed: {finder['error']}" if finder["status"] == "unconfirmed" else ""))
     except Cancelled:
         finder.update(status="cancelled", error="cancelled")
     except Exception as error:
+        if isinstance(error, AgentError) and error.answer:
+            with suppress(ParseError):
+                reported, invalid = parse(error.answer)
+                findings += [item for item in reported if item not in findings]
+                problems += invalid
         message = str(error) if isinstance(error, (AgentError, ParseError)) else f"internal error: {error!r}"
         fail_finder(finder, message)
         runner.log(f"{name}: failed: {message}")
@@ -1144,8 +1378,13 @@ def run_verifier(runner, group):
             prompt = verifier_claim_prompt(finding)
         verdict = ask_json(agent, prompt, lambda text, strict: parse_verdict(extract_json(text, "verdict"), strict),
                            "2-claim")
-        result.update(verdict, status="ok")
-        runner.log(f"{name}: {verdict['verdict']}")
+        result.update(read_status(agent, verifier_witnesses(plan, finding, agent.tools.prompts[0])))
+        if result["status"] == "ok":
+            result.update(verdict)
+            runner.log(f"{name}: {verdict['verdict']}")
+        else:
+            result["unconfirmed_verdict"] = verdict
+            runner.log(f"{name}: unconfirmed: {result['error']}")
     except Cancelled:
         result.update(status="cancelled", error="cancelled")
     except Exception as error:
@@ -1186,7 +1425,7 @@ def run_parallel(runner, tasks, parallel):
 def codex_weekly(runner):
     try:
         result = subprocess.run([*runner.codex_job, "usage", "--json"], capture_output=True, text=True, timeout=90,
-                                env=agent_environment())
+                                env=agent_environment(), umask=processes.agent_umask)
         weekly = (json.loads(result.stdout).get("limits") or {}).get("weekly") or {}
         return weekly.get("used_percent")
     except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
@@ -1266,23 +1505,40 @@ def resolve_change(repo, checkout, args):
 
 def resolve_context(repo, head, patterns):
     """Context files: repo paths and globs as of the reviewed commit, or files elsewhere (copied in later)."""
+    if not patterns:
+        return []
     # -z: without it git quotes unusual names (non-ASCII ones, by default), which then match nothing. Read as bytes,
     # because a name may hold anything but NUL, also what text decoding would change (a carriage return, outer spaces).
-    listed = git_result(repo, "ls-tree", "-r", "-z", "--name-only", head, text=False)
+    listed = git_result(repo, "ls-tree", "-r", "-z", head, text=False)
     if listed.returncode:
         raise SetupError(f"git ls-tree: {os.fsdecode(listed.stderr).strip() or listed.returncode}")
-    tracked = [os.fsdecode(p) for p in listed.stdout.split(b"\0") if p]
+    tracked = {}
+    for entry in listed.stdout.split(b"\0"):
+        if entry:
+            metadata, name = entry.split(b"\t", 1)
+            tracked[os.fsdecode(name)] = metadata.split()[0]
     context_collision = any(p == CONTEXT_DIR or p.startswith(CONTEXT_DIR + "/") for p in tracked)
-    items, seen = [], set()
+    items, seen, skipped = [], set(), set()
+
+    def skip(path, pattern, kind):
+        if path == pattern:
+            raise SetupError(f"--context {path!r} is a {kind}, expected a regular file")
+        if path not in skipped:
+            skipped.add(path)
+            terminal.print_line(f"review-verify: --context skipping {kind} {path!r}", file=sys.stderr)
+
     for pattern in patterns:
         expanded = os.path.expanduser(pattern)
         if os.path.isabs(expanded):
             if context_collision:
                 raise SetupError(f"{CONTEXT_DIR} already exists in the reviewed checkout; cannot copy external context")
-            matches = [p for p in sorted(glob.glob(expanded)) if os.path.isfile(p)]
+            matches = [p for p in sorted(glob.glob(expanded)) if os.path.islink(p) or os.path.isfile(p)]
             if not matches:
                 raise SetupError(f"--context {pattern}: no such file")
             for path in matches:
+                if os.path.islink(path):
+                    skip(path, expanded, "symlink")
+                    continue
                 items.append({"path": f"{CONTEXT_DIR}/{len(items) + 1}-{os.path.basename(path)}",
                               "source": path, "copy": None})
             continue
@@ -1292,6 +1548,11 @@ def resolve_context(repo, head, patterns):
             raise SetupError(f"--context {pattern}: matches no file in {head[:12]} "
                              "(use an absolute path for files outside the repository or not committed)")
         for path in matches:
+            # Decide from the reviewed tree, even if the source checkout has a different file here.
+            mode = tracked[path]
+            if mode in (b"120000", b"160000"):
+                skip(path, pattern, "symlink" if mode == b"120000" else "submodule")
+                continue
             if path not in seen:
                 seen.add(path)
                 items.append({"path": path, "source": path, "copy": None})
@@ -1328,6 +1589,136 @@ def load_extra(files):
         extra.append({"name": f"x{n}", "file": str(path), "source": str(source), "family": family,
                       "findings": findings})
     return extra
+
+
+def committed_blob(repo, head, path, *, required=False):
+    """Look up literal names (even with newlines) and read by object ID. Stay inside the commit."""
+    original = path
+    seen = set()
+    while path not in seen and len(seen) < 40:
+        if not path or os.path.isabs(path) or ".." in Path(path).parts or "\0" in path:
+            break
+        seen.add(path)
+        try:
+            entry = git_result(repo, "--literal-pathspecs", "ls-tree", "-z", head, "--", path, text=False)
+        except UnicodeEncodeError:  # an invalid filename in a finding
+            break
+        if entry.returncode:
+            raise SetupError(f"git ls-tree {path!r}: {os.fsdecode(entry.stderr).strip() or entry.returncode}")
+        metadata, _, name = entry.stdout.partition(b"\t")
+        if name != os.fsencode(path) + b"\0":
+            break
+        mode, kind, oid = metadata.split()
+        if kind != b"blob":
+            break
+        result = git_result(repo, "cat-file", "blob", oid.decode("ascii"), text=False)
+        if result.returncode:
+            raise SetupError(f"git cat-file {path!r}: {os.fsdecode(result.stderr).strip() or result.returncode}")
+        if mode != b"120000":
+            return result.stdout.decode("utf-8", errors="replace")
+        path = os.path.normpath(os.path.join(os.path.dirname(path), os.fsdecode(result.stdout)))
+    if required:
+        raise SetupError(f"cannot read committed context file {original!r} at {head[:12]}")
+    return ""  # A location can refer to a removed file.
+
+
+def diff_lines(patch):
+    in_hunk = False
+    for line in patch.split("\n"):
+        if line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith(("+", "-")):
+            yield line[1:]
+
+
+def choose_witnesses(groups, excluded, already=(), limit=WITNESS_MAX):
+    """Give each file or cited range one new usable line per round until the budget runs out."""
+    pending = deque(map(iter, groups))
+    witnesses = set()
+    while pending and len(witnesses) < limit:
+        group = pending.popleft()
+        for line in group:
+            witness = line.strip()[:WITNESS_MAX_LENGTH]
+            if (len(witness) >= WITNESS_MIN_LENGTH and "\ufffd" not in line
+                    and witness not in witnesses and witness not in already
+                    and not any(witness in text for text in excluded)):
+                witnesses.add(witness)
+                pending.append(group)
+                break
+    return witnesses
+
+
+def prepare_witnesses(plan):
+    repo, base, head = plan["git_common_dir"], plan["base"], plan["head"]
+    excluded = [plan["scope_text"], plan["history_text"]]
+    for item in plan["context"]:
+        if item["copy"]:
+            text = Path(item["copy"]).read_text(encoding="utf-8", errors="replace")
+        else:
+            text = committed_blob(repo, head, item["path"], required=True)
+        excluded.append(text)
+    diff = git_result(repo, "diff", "-U0", "--no-ext-diff", "--no-textconv", "--no-color", base, head, text=False)
+    if diff.returncode:
+        raise SetupError(f"git diff: {os.fsdecode(diff.stderr).strip() or diff.returncode}")
+    patches = re.split(r"^diff --git ", diff.stdout.decode("utf-8", errors="replace"), flags=re.M)[1:]
+    witnesses = choose_witnesses((diff_lines(patch) for patch in patches), excluded)
+    kind = "lines"
+    if not witnesses:
+        paths = git_result(repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, head, text=False)
+        if paths.returncode:
+            raise SetupError(f"git diff --name-only: {os.fsdecode(paths.stderr).strip() or paths.returncode}")
+        # A short name such as "main" by itself is too easy to find in unrelated output.
+        for path in os.fsdecode(paths.stdout).split("\0"):
+            if (len(path) >= 5 and path.isprintable() and "\ufffd" not in path
+                    and not any(path in text for text in excluded)):
+                witnesses.add(path)
+                if len(witnesses) == WITNESS_MAX:
+                    break
+        kind = "paths"
+    plan.update(witnesses=witnesses, witness_kind=kind, witness_exclusions=excluded)
+    if kind == "paths":
+        plan["diff_headers"] = ["diff --git " + patch.partition("\n")[0] for patch in patches]
+
+
+def change_witnesses(plan, prompt):
+    witnesses = {w for w in plan["witnesses"] if w not in prompt}
+    if not witnesses and plan.get("diff_headers"):
+        # A prompt can name every changed path, especially for a verifier. Require the
+        # actual Git header in that case, and never accept a header copied from context.
+        for header in plan["diff_headers"]:
+            if ("\ufffd" not in header and header not in prompt
+                    and not any(header in text for text in plan["witness_exclusions"])):
+                witnesses.add(header)
+                if len(witnesses) == WITNESS_MAX:
+                    break
+    return witnesses
+
+
+def cited_lines(lines, start, end):
+    """Include both ends even for a range longer than the budget, then three lines either side."""
+    left, right = start - 1, min(len(lines), end) - 1
+    while left <= right:
+        yield lines[left]
+        if right > left:
+            yield lines[right]
+        left, right = left + 1, right - 1
+    yield from lines[max(0, start - 4):start - 1]
+    yield from lines[end:end + 3]
+
+
+def verifier_witnesses(plan, finding, prompt=""):
+    change = change_witnesses(plan, prompt)
+    excluded = [*plan["witness_exclusions"], prompt]
+    files, ranges = {}, []
+    for loc in finding["locations"]:
+        path = loc["path"]
+        if path not in files:
+            files[path] = committed_blob(plan["git_common_dir"], plan["head"], path).split("\n")
+        if start := loc.get("start_line"):
+            ranges.append(cited_lines(files[path], start, loc.get("end_line") or start))
+    nearby = choose_witnesses(ranges, excluded, change)
+    rest = choose_witnesses(files.values(), excluded, change | nearby, WITNESS_MAX - len(nearby))
+    return change | nearby | rest
 
 
 def prepare(args):
@@ -1370,18 +1761,20 @@ def prepare(args):
         commits = git(checkout, "rev-list", "--count", f"{base}..{head}")
         shortstat = git(checkout, "diff", "--no-ext-diff", "--no-textconv", "--shortstat", base, head)
         source_git_dir = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        plan = {"repo": str(repo), "repo_name": repo.name, "what": what, "base": base, "head": head,
+                "git_common_dir": str(checkout), "source_git_dir": source_git_dir, "source_objects": str(objects),
+                "change": {"commits": int(commits), "shortstat": shortstat},
+                "folder": str(folder), "label_prefix": f"rv-{slug}-{now:%y%m%d-%H%M%S}-{uuid.uuid4().hex[:12]}",
+                "finders": finders, "builders": builders,
+                "scope_file": str(Path(args.scope).expanduser()) if args.scope else None,
+                "scope_text": scope_text, "history_file": str(Path(args.history).expanduser()) if args.history else None,
+                "history_text": history_text, "context": context, "extra": extra}
+        prepare_witnesses(plan)
     except BaseException:
         with suppress(OSError):
             shutil.rmtree(folder)
         raise
-    return {"repo": str(repo), "repo_name": repo.name, "what": what, "base": base, "head": head,
-            "git_common_dir": str(checkout), "source_git_dir": source_git_dir, "source_objects": str(objects),
-            "change": {"commits": int(commits), "shortstat": shortstat},
-            "folder": str(folder), "label_prefix": f"rv-{slug}-{now:%y%m%d-%H%M%S}-{uuid.uuid4().hex[:12]}",
-            "finders": finders, "builders": builders,
-            "scope_file": str(Path(args.scope).expanduser()) if args.scope else None,
-            "scope_text": scope_text, "history_file": str(Path(args.history).expanduser()) if args.history else None,
-            "history_text": history_text, "context": context, "extra": extra}
+    return plan
 
 
 def preflight(runner, uses_codex, uses_claude):
@@ -1427,7 +1820,7 @@ def finder_line(f, run):
         what = "open: anything that matters"
     added = " (added as the open finder)" if f.get("added_as_open") else ""
     status = "" if f.get("status") in (None, "ok") else f" · **{f['status']}: {f.get('error')}**"
-    count = f" · {plural(f['findings'], 'finding')}" if f.get("status") == "ok" or f["findings"] else ""
+    count = f" · {plural(f['findings'], 'finding')}" if f.get("status") in ("ok", "unconfirmed") or f["findings"] else ""
     if denials := f.get("permission_denials"):
         count += f" · {plural(denials, 'tool call')} denied"
     return f"- {f['name']} · {describe_agent(f)} · {what}{added}{count}{status}"
@@ -1476,6 +1869,13 @@ def item_lines(group, run):
         if v.get("other_issues"):
             lines.append("- **Also noticed nearby (not checked):**")
             lines += [f"  - {o}" for o in v["other_issues"]]
+    elif v.get("status") == "unconfirmed":
+        lines.append(f"- **Check failed:** unconfirmed: {v['error']}")
+        if answer := v.get("unconfirmed_verdict"):
+            lines.append(f"- **Unconfirmed verdict:** {answer['verdict']} (not counted)")
+            lines.append(f"- **Verifier:** {answer['summary']}")
+            if answer["evidence"]:
+                lines += ["- **Evidence:**", "", fence(answer["evidence"]), ""]
     elif v:
         lines.append(f"- **Check {v.get('status')}:** {v.get('error')}")
     else:
@@ -1554,7 +1954,8 @@ def build_report(run):
     raised = sum(len(g["members"]) for g in groups)
     lines = [f"# Checked review: {run['repo_name']} {run['what']}", "",
              f"**Reviewed commit:** `{run['head']}`. Every verdict here holds for this commit only.", "",
-             f"**Result:** {verdict_summary(checked)}, {len(unchecked)} not checked, {len(failed)} checks failed. "
+             "**Result:** " + ("Incomplete review. " if run["status"] == "partial" else "") +
+             f"{verdict_summary(checked)}, {len(unchecked)} not checked, {len(failed)} checks failed. "
              f"Run status: {run['status']}.", ""]
     lines.append(f"- Change: what `{run['head'][:12]}` adds since `{run['base'][:12]}` "
                  f"({plural(run['change']['commits'], 'commit')}, {run['change']['shortstat']}) in {run['repo']}")
@@ -1573,6 +1974,8 @@ def build_report(run):
     lines.append(f"- Scope notes supplied in finder prompts only: {run.get('scope_file') or 'none'}")
     lines.append("- Context for finders and verifiers: "
                  + (", ".join(f"`{c['source']}`" for c in run["context"]) or "none"))
+    if run.get("witness_kind") == "paths":
+        lines.append("- Read evidence for the change uses changed paths.")
     lines.append("- Verifiers: a fresh agent per finding, "
                  + {"other": "of the other model family than its finder",
                     "codex": "all Codex", "claude": "all Claude"}[run["verifier_family"]]
@@ -1653,7 +2056,7 @@ def build_report(run):
         lines.append(f"| {a['name']} `{a['id']}` | {a['role']} | {describe_agent(a)} | {time_span} | {a['turns']} | "
                      f"{tokens} | {cost} | {status} |")
     lines.append("")
-    return "\n".join(lines)
+    return terminal.escape("\n".join(lines), multiline=True)
 
 
 def public_run(plan, args, runner, groups, status, weekly):
@@ -1662,7 +2065,8 @@ def public_run(plan, args, runner, groups, status, weekly):
     finders = [dict(f, findings=len(f.get("findings") or [])) for f in plan["finders"]]
     return {"version": 1, "tool": "review-verify", "status": status, "repo": plan["repo"],
             "repo_name": plan["repo_name"], "what": plan["what"], "base": plan["base"], "head": plan["head"],
-            "change": plan["change"], "folder": plan["folder"], "finders": finders, "builders": plan["builders"],
+            "change": plan["change"], "witness_kind": plan["witness_kind"],
+            "folder": plan["folder"], "finders": finders, "builders": plan["builders"],
             "scope_file": plan["scope_file"],
             "context": [{"path": c["path"], "source": c["source"]} for c in plan["context"]],
             "extra": [{"name": e["name"], "file": e["file"], "source": e["source"], "family": e["family"],
@@ -1735,9 +2139,9 @@ def stop_review(argv):
     try:
         reviews.stop(argv[0])
     except (processes.JobError, OSError) as error:
-        print(f"review-verify: {error}", file=sys.stderr)
+        terminal.print_line(f"review-verify: {error}", file=sys.stderr)
         return 1
-    print(f"{argv[0]}: stopping; it writes its report first")
+    terminal.print_line(f"{argv[0]}: stopping; it writes its report first")
     return 0
 
 
@@ -1749,13 +2153,13 @@ def main(argv=None):
     try:
         plan = prepare(args)
     except (SetupError, OSError) as error:
-        print(f"review-verify: {error}", file=sys.stderr)
+        terminal.print_line(f"review-verify: {error}", file=sys.stderr)
         return 2
     runner = Runner(plan, args)
     with suppress(OSError):
         if pending := processes.clean_turn_services(runner.turn_markers()):  # left by a review that died
-            print("review-verify: cleanup of an earlier review is still pending (codex-job doctor explains it): "
-                  f"{'; '.join(pending)}", file=sys.stderr)
+            terminal.print_line("review-verify: cleanup of an earlier review is still pending "
+                                f"(codex-job doctor explains it): {'; '.join(pending)}", file=sys.stderr)
     finders = plan["finders"]
     families = {f["family"] for f in finders}
     if args.verify_max:
@@ -1763,7 +2167,7 @@ def main(argv=None):
     try:
         preflight(runner, "codex" in families, "claude" in families)
     except SetupError as error:
-        print(f"review-verify: {error}", file=sys.stderr)
+        terminal.print_line(f"review-verify: {error}", file=sys.stderr)
         with suppress(OSError):
             shutil.rmtree(plan["git_common_dir"])
         return 2
@@ -1830,17 +2234,18 @@ def main(argv=None):
     if status == "complete" and failed:
         status = "partial"
     run = public_run(plan, args, runner, groups, status, weekly)
-    report_json = runner.write("report.json", json.dumps(run, indent=2, ensure_ascii=False) + "\n")
+    report_json = runner.write("report.json", json.dumps(run, indent=2) + "\n")
     report_md = runner.write("report.md", build_report(run))
     runner.publish(state=status, phase="done", ended=store.stamp(), report=str(report_md))
     checked = [g for g in groups if (g.get("verification") or {}).get("status") == "ok"]
-    print(f"Report: {report_md} (JSON: {report_json})")
-    print(f"{verdict_summary(checked)}. Run status: {status}. Cost: {cost_line(run)}")
+    terminal.print_line(f"Report: {report_md} (JSON: {report_json})")
+    prefix = "Incomplete review. " if status == "partial" else ""
+    terminal.print_line(f"{prefix}{verdict_summary(checked)}. Run status: {status}. Cost: {cost_line(run)}")
     return {"complete": 0, "partial": 1, "crashed": 1}.get(status, 130)
 
 
 if __name__ == "__main__":
-    os.umask(0o077)
+    processes.private_umask()
     if sys.argv[1:2] == ["--internal-claude-turn"]:
         processes.run_isolated_turn(sys.argv[2], float(sys.argv[3]))
         sys.exit(0)

@@ -63,15 +63,17 @@ fresh agent from the other family checks whether the issue is real and how sever
 
 ## Requirements
 
-- macOS only for now. Linux follows once its test run has passed. Windows is unsupported.
+- macOS or Linux (tested on Ubuntu and Fedora). On Linux, Claude Code's sandbox needs `bwrap` (Bubblewrap) and
+  `socat`. Windows: not directly. Inside WSL2, aresx runs as on Linux, but that hasn't been tried yet.
 - Python 3.9 or newer. The scripts use only the standard library.
 - Claude Code 2.1.348 and Codex CLI 0.177.1 are the versions this release was tested with. Put `claude`,
   `codex` and `python3` on PATH and sign in to both. Earlier versions are unverified.
 - Git for reviews, and `gh` to review a GitHub pull request by number.
 
-Jobs and review agents start through launchd. If the calling agent runs commands in a sandbox (Claude Code's
-Bash sandbox, Codex's sandbox), the plugin's commands need to run outside it; the skills say so. Each job
-still runs in the sandbox its own `-s` mode sets.
+On macOS, jobs and review agents start through launchd; on Linux, under a supervisor process that adopts
+everything they start. If the calling agent runs commands in a sandbox (Claude Code's Bash sandbox, Codex's
+sandbox), the plugin's commands need to run outside it; the skills say so. Each job still runs in the sandbox
+its own `-s` mode sets.
 
 ## Jobs
 
@@ -95,9 +97,10 @@ mode, since one would replace the profile, and `-s` together with a profile is r
 
 `stop LABEL` drops queued messages and ends the job's worker, the agent process (Codex's app-server or Claude
 Code) and every process they started, including children that start new sessions: they all share the job's
-launchd resource coalition, which `stop` sweeps. A job that starts another job (an agent running `codex-job`
-or `claude-job` itself) creates a separate job with its own label and coalition, which stopping the outer job
-leaves running. Stop each of those by its own label; `list --all` shows them.
+launchd resource coalition on macOS, or its supervisor on Linux, and `stop` sweeps them. A job that starts
+another job (an agent running `codex-job` or `claude-job` itself) creates a separate job with its own label and
+coalition, which stopping the outer job leaves running. Stop each of those by its own label; `list --all`
+shows them.
 
 ### Claude jobs
 
@@ -393,13 +396,25 @@ Codex: docs-pass completed. Its report lists the four files it changed.
   folders, their temp folder, the folders on PATH and the system folders Codex's `:minimal` set holds. For a `bin`
   or `sbin` folder on PATH outside your home folder, that includes the folder above it with everything in it
   (`/opt/tool` for `/opt/tool/bin`), since programs load their libraries from there.
+  On Linux the profile also grants the resolved Codex executable, its standalone `releases/<version>-<target>`
+  folder, or its npm platform package. The install grant excludes folders containing a Codex home, sign-in files,
+  configuration or sessions. If Bubblewrap cannot re-execute Codex (`bwrap: execvp`), point `CODEX_BIN` or `PATH`
+  at the native Codex binary.
   Each Codex agent's job stops itself 5 minutes after the turn's `--timeout` if the review is gone.
   Use a new path when you give `--out`.
+- A finder or verifier is **unconfirmed** if its successful tool results across all turns show too little of the
+  reviewed change. An unconfirmed finder still sends findings for verification, and an unconfirmed verifier's
+  verdict appears under "Check failed" and doesn't count. Either makes the review incomplete (exit 1).
+  Tool denials and command errors are informational.
+- Codex review jobs keep command output, including parts of repository files, in the job store until pruned.
+  Deleting the review folder leaves those logs in place. Run `codex-job prune --dry-run` to see which jobs
+  would be removed, then `codex-job prune` to remove them. This covers all eligible jobs in the store after
+  more than 84 days of inactivity.
 - This is a side project.
 
 ## Known limits
 
-What can still go wrong, and when. All but the first need a rare coincidence or output never seen so far.
+What can still go wrong, and when.
 
 - Sign-in variables: if you sign in to Claude through a variable (`ANTHROPIC_API_KEY`,
   `CLAUDE_CODE_OAUTH_TOKEN`, Bedrock or Vertex keys), a sandboxed Claude job's commands can read it. A command
@@ -412,6 +427,16 @@ What can still go wrong, and when. All but the first need a rare coincidence or 
   would count again as one of Claude's own turns (its tokens twice) or, as an error, end the turn running then as
   failed. A late repeat while a later turn runs and another message is held could let the job end Claude after a
   minute without output, failing that turn.
+- A review checks that each agent could read the change. It can't tell how carefully it read. Common lines
+  such as imports can count even when the agent saw them in an unchanged file.
+- An agent that reads only a small part of the change: it needs three changed lines in its own tool output, and
+  the lines that count are spread across the changed files. If it reads only one or two changed lines of code beside
+  a large generated file such as a lockfile, or only one file of a change spanning a few hundred files, it is
+  marked unconfirmed and the review ends incomplete.
+- If a change replaces one very long line with another, the start of the new line can fall between the parts
+  of the diff that Codex logs. An agent that read the whole diff can still be marked unconfirmed.
+- When there are no usable lines, a review looks for changed paths. A short name can turn up in unrelated
+  output, and Git can quote a name with accents so it no longer matches.
 - Two review cleanups at once: if one cleanup (`doctor`, or a review starting) reads a review's record just as
   that review's runner dies, it can delete the record without ending the review agent's processes, which then run
   until they finish.

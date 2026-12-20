@@ -9,6 +9,7 @@ import socket
 import sys
 import tempfile
 
+from . import processes
 from .processes import clean_env, Disconnected, ENTRY, JobError, MAC, Rejected  # noqa: F401 (re-exported)
 
 # A job started inside Claude Code's macOS shell sandbox can hang during initialize.
@@ -172,7 +173,8 @@ async def connect(cwd, config=(), env=None, *, standalone=False, experimental=Fa
     try:
         with child:
             proc = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env or clean_env(), stdin=child,
-                                                        stdout=child, pass_fds=(child_status.fileno(),) if status else ())
+                                                        stdout=child, pass_fds=(child_status.fileno(),) if status else (),
+                                                        umask=processes.agent_umask)
         if child_status:
             child_status.close()
         reader, writer = await asyncio.open_connection(sock=parent, limit=64 * 1024 * 1024)

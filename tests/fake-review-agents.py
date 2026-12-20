@@ -11,6 +11,7 @@ prompt live in $FAKE_AGENTS_DIR. Answers depend on the prompt:
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import time
@@ -47,23 +48,32 @@ def answer(family, agent, prompt):
         data["role"] = "verifier"
     data["turns"] += 1
     record.write_text(json.dumps(data))
+    probe_mode = None
+    if os.environ.get("FAKE_AGENT_UMASK_PROBE"):
+        probe = Path(f"umask-probe-{agent}-{data['turns']}")
+        subprocess.run(["/bin/sh", "-c", ': > "$1"', "sh", str(probe)], check=True)
+        probe_mode = stat.S_IMODE(probe.stat().st_mode)
     log({"family": family, "agent": agent, "role": data["role"], "turn": data["turns"], "cwd": os.getcwd(),
          "prompt": prompt, "claude_session_env": "CLAUDE_CODE_SESSION_ID" in os.environ,
          "api_key": "ANTHROPIC_API_KEY" in os.environ, "pid": os.getpid(),
          "credentials": sorted(name for name in os.environ.get("FAKE_CREDENTIAL_NAMES", "").split()
                                if name in os.environ),
          "scrub": os.environ.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
-         "claude_tmpdir": os.environ.get("CLAUDE_CODE_TMPDIR")})
+         "claude_tmpdir": os.environ.get("CLAUDE_CODE_TMPDIR"), "probe_mode": probe_mode})
     if data["role"] == "finder":
+        if os.environ.get("FAKE_FINDER_ANSWER") is not None:  # every finder turn answers this text
+            return os.environ["FAKE_FINDER_ANSWER"], "ok"
         if "SLOWFINDER" in prompt:
             return "", "slow"
+        if family == "codex" and os.environ.get("FAKE_REVIEW_CODEX_EMPTY"):
+            return '{"findings": []}', "ok"
         if os.environ.get("FAKE_BAD_SIBLING") and family == "claude":
             if data["turns"] == 1:
                 return json.dumps({"findings": [*CLAUDE_FINDINGS["findings"], {"title": "Missing fields"}]}), "ok"
             if os.environ["FAKE_BAD_SIBLING"] == "fail":
                 return "", "fail"
             return '{"findings": []}', "ok"
-        if family == "claude" and data["turns"] == 1:
+        if (family == "claude" or os.environ.get("FAKE_PROOF_ON_RETRY")) and data["turns"] == 1:
             return "I looked around and found a few things worth mentioning.", "ok"
         return "```json\n" + json.dumps(CODEX_FINDINGS if family == "codex" else CLAUDE_FINDINGS) + "\n```", "ok"
     if "First pass:" in prompt:
@@ -92,6 +102,10 @@ def answer(family, agent, prompt):
 
 def option(args, name):
     return args[args.index(name) + 1] if name in args else None
+
+
+def diff():
+    return subprocess.check_output(["git", "diff", "main", "HEAD"], text=True)
 
 
 def codex(args):
@@ -130,7 +144,18 @@ def codex(args):
         text, outcome = answer("codex", label, prompt)
         report = jobs / f"{label}-report-{len(job['turns']) + 1}.md"
         report.write_text(text)
+        override = os.environ.get("FAKE_REVIEW_CODEX_COMMANDS")
+        commands = json.loads(override) if override is not None else [
+            {"command": "git diff main HEAD", "output": diff(), "exit_code": 0, "status": "completed"}]
+        if override is None and Path.cwd().name != "finders" and Path("config.py").is_file():
+            commands.append({"command": "cat config.py", "output": Path("config.py").read_text(), "exit_code": 0})
+        if os.environ.get("FAKE_PROOF_ON_RETRY") and not job["turns"]:
+            commands = []
+        if by_turn := os.environ.get("FAKE_REVIEW_CODEX_COMMANDS_BY_TURN"):  # a list per turn, the last repeats
+            by_turn = json.loads(by_turn)
+            commands = by_turn[min(len(job["turns"]), len(by_turn) - 1)]
         job["turns"].append({"outcome": outcome, "report": str(report),
+                             "commands": commands,
                              "tokens": {"input": 1000, "cached": 400, "output": 100, "reasoning": 20}})
         path.write_text(json.dumps(job))
         print(f"{label}: accepted")
@@ -160,6 +185,11 @@ def codex(args):
         return result["exit_code"]
     if action == "status":
         print(json.dumps({"label": label, "turns": [{"tokens": t["tokens"]} for t in job["turns"]]}))
+        return 0
+    if action == "logs":
+        for n, turn in enumerate(job["turns"], 1):
+            for command in turn["commands"]:
+                print(json.dumps(dict(command, type="command", turn=n)))
         return 0
     if action == "stop":
         (jobs / f"{label}.stopped").write_text("")
@@ -199,6 +229,45 @@ def claude(args):
                         "output_tokens": 300}}
     if "FAKE-DENIED-TOOL" in prompt:
         result["permission_denials"] = [{"tool_name": "Edit", "tool_use_id": "test", "tool_input": {}}]
+    # FAKE_CLAUDE_TOOL_FAILURE: one tool use, or a list (an entry without "error" succeeds with its "output").
+    # FAKE_CLAUDE_DENIALS: entries added to the result's permission_denials.
+    # FAKE_CLAUDE_FAILURE_ROLE (finder or verifier): both only in that kind of review worktree.
+    # In both, @CWD@ stands for the agent's worktree.
+    here = json.dumps(os.getcwd())[1:-1]
+    tool_failure = os.environ.get("FAKE_CLAUDE_TOOL_FAILURE", "").replace("@CWD@", here)
+    tool_results = os.environ.get("FAKE_CLAUDE_TOOL_RESULTS")
+    by_turn = json.loads(os.environ.get("FAKE_CLAUDE_TOOL_RESULTS_BY_TURN", "null"))
+    denials = os.environ.get("FAKE_CLAUDE_DENIALS", "").replace("@CWD@", here)
+    role = os.environ.get("FAKE_CLAUDE_FAILURE_ROLE")
+    if role and role != ("finder" if Path.cwd().name == "finders" else "verifier"):
+        tool_failure = tool_results = denials = by_turn = None
+    if denials:
+        result["permission_denials"] = [*result.get("permission_denials", []), *json.loads(denials)]
+    if tool_failure:
+        result["result"] = ('{"findings": []}' if Path.cwd().name == "finders"
+                            else '{"verdict": "UNSURE", "summary": "It could go either way."}')
+    if option(args, "--output-format") == "stream-json":
+        override = tool_failure or tool_results
+        if "First pass:" in prompt:
+            override = os.environ.get("FAKE_CLAUDE_FIRST_PASS_TOOLS", override)
+        uses = json.loads(override) if override is not None else [
+            {"name": "Bash", "input": {"command": "git diff main HEAD"}, "output": diff()}]
+        if override is None and Path.cwd().name != "finders" and Path("config.py").is_file():
+            uses.append({"name": "Read", "input": {"file_path": "config.py"}, "output": Path("config.py").read_text()})
+        if os.environ.get("FAKE_PROOF_ON_RETRY") and "Your answer could not be used:" not in prompt:
+            uses = []
+        if by_turn:  # FAKE_CLAUDE_TOOL_RESULTS_BY_TURN: a list of tool uses per turn, the last repeats
+            turn = json.loads((STATE / f"agent-{session}.json").read_text())["turns"]
+            uses = by_turn[min(turn, len(by_turn)) - 1]
+        for n, use in enumerate(uses if isinstance(uses, list) else [uses]):
+            use, use_id = dict(use), "test-read" if n == 0 else f"test-read-{n}"
+            error = use.pop("error", None)
+            output = use.pop("output", "ok")
+            print(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": use_id, **use}]}}))
+            print(json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": use_id, "is_error": error is not None,
+                 "content": output if error is None else error}]}}))
     print(json.dumps(result))
     return 0 if outcome == "ok" else 1
 

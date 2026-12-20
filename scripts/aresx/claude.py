@@ -347,7 +347,7 @@ class Session:
         proc = await asyncio.create_subprocess_exec(
             *command(self.exe, job, opts, self.thread, self.created), cwd=job["worktree"], env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            limit=64 * 1024 * 1024)
+            limit=64 * 1024 * 1024, umask=processes.agent_umask)
         self.process = Process(proc)
         self.unclaimed = []  # an earlier process's own turn ended with it
         self.running = (opts["model"], opts["effort"], opts["sandbox"])

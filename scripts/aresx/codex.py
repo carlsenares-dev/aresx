@@ -26,6 +26,9 @@ def check_options(model, effort):
 
 
 PROFILE = "profile:"  # a job's sandbox when -c default_permissions=NAME selects a Codex permission profile
+REVIEW_PROFILE = "aresx-review"
+REVIEW_OUTPUT_HEAD = 48 * 1024
+REVIEW_OUTPUT_TAIL = 8 * 1024
 
 
 def profile_name(config):
@@ -222,8 +225,15 @@ class Session:
                     events.append({"type": "report", "turn": turn, "text": item["text"]})
                 return events
             if kind == "commandExecution":
-                return [{"type": "command", "turn": turn, "command": item["command"],
-                         "exit_code": item.get("exitCode")}]
+                code, status = item.get("exitCode"), item.get("status")
+                event = {"type": "command", "turn": turn, "command": item["command"], "exit_code": code}
+                if self.mode == PROFILE + REVIEW_PROFILE:
+                    output = item.get("aggregatedOutput") or ""
+                    if len(output) > REVIEW_OUTPUT_HEAD + REVIEW_OUTPUT_TAIL:
+                        # Keep the slices separate so a match cannot span the omitted output.
+                        output = [output[:REVIEW_OUTPUT_HEAD], output[-REVIEW_OUTPUT_TAIL:]]
+                    event.update(status=status, output=output)
+                return [event]
             if kind == "fileChange":
                 return [{"type": "files", "turn": turn, "paths": [change["path"] for change in item["changes"]]}]
             return []

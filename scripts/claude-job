@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Run and steer Claude Code as a background job."""
-import os
 import sys
 
 if sys.platform not in ("darwin", "linux"):
-    sys.exit("claude-job supports macOS. Linux is unverified. Windows is unsupported.")
+    sys.exit("claude-job supports macOS and Linux. On Windows, run it inside WSL2.")
 
+from aresx import processes
 from aresx.cli import main
 
 if __name__ == "__main__":
-    os.umask(0o077)
+    processes.private_umask()
     sys.exit(main("claude"))

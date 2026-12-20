@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 CLAUDE = shutil.which("claude")
-FAKE_KEY = "sk-ant-api03-review-verify-test"
+FAKE_KEY = "fake-anthropic-key-review-verify-test"
 FINDINGS = {"findings": [
     {"kind": "bug", "locations": ["calc.py:2"], "title": "Wrong divisor",
      "claim": "The divisor is one too small.", "severity": "high"},
@@ -160,6 +160,8 @@ class ClaudeIntegrationTests(unittest.TestCase):
                     ("Read", {"file_path": str(folder / "worktrees/finders/calc.py")}),
                     bash("touch finder-probe.txt"),
                     ("Read", {"file_path": str(calc)}),
+                    # Reviews require proof that each agent read the change: the diff shows both versions.
+                    bash("git diff HEAD~1 HEAD"),
                 ],
                 "verifier": [
                     bash("env | awk -F= '/^(PATH|ANTHROPIC_API_KEY|GH_TOKEN)=/ { print $1 }'"),
@@ -221,6 +223,9 @@ class ClaudeIntegrationTests(unittest.TestCase):
         self.assertIn("(len(xs) - 1)", tool_result("finder", 1))
         tool_result("finder", 2, error=True)
         tool_result("finder", 3, error=True)
+        finder_diff = tool_result("finder", 4)
+        self.assertIn("-    return sum(xs) / len(xs)", finder_diff)
+        self.assertIn("+    return sum(xs) / (len(xs) - 1)", finder_diff)
         tool_env = tool_result("verifier", 0)
         self.assertIn("PATH", tool_env)
         self.assertNotIn("ANTHROPIC_API_KEY", tool_env)
