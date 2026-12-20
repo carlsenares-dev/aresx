@@ -401,13 +401,17 @@ Codex: docs-pass completed. Its report lists the four files it changed.
   Use a new path when you give `--out`.
 - A finder or verifier is **unconfirmed** if its successful tool results across all turns show too little of the
   reviewed change. An unconfirmed finder still sends findings for verification, and an unconfirmed verifier's
-  check fails. Either makes the review incomplete (exit 1). Tool denials and command errors are informational.
-  Codex review job logs include bounded command output, which can contain repository content.
+  verdict appears under "Check failed" and doesn't count. Either makes the review incomplete (exit 1).
+  Tool denials and command errors are informational.
+- Codex review jobs keep command output, including parts of repository files, in the job store until pruned.
+  Deleting the review folder leaves those logs in place. Run `codex-job prune --dry-run` to see which jobs
+  would be removed, then `codex-job prune` to remove them. This covers all eligible jobs in the store after
+  more than 84 days of inactivity.
 - This is a side project.
 
 ## Known limits
 
-What can still go wrong, and when. All but the first need a rare coincidence or output never seen so far.
+What can still go wrong, and when.
 
 - Sign-in variables: if you sign in to Claude through a variable (`ANTHROPIC_API_KEY`,
   `CLAUDE_CODE_OAUTH_TOKEN`, Bedrock or Vertex keys), a sandboxed Claude job's commands can read it. A command
@@ -420,6 +424,12 @@ What can still go wrong, and when. All but the first need a rare coincidence or 
   would count again as one of Claude's own turns (its tokens twice) or, as an error, end the turn running then as
   failed. A late repeat while a later turn runs and another message is held could let the job end Claude after a
   minute without output, failing that turn.
+- A review checks that each agent could read the change. It can't tell how carefully it read. Common lines
+  such as imports can count even when the agent saw them in an unchanged file.
+- If a change replaces one very long line with another, the start of the new line can fall between the parts
+  of the diff that Codex logs. An agent that read the whole diff can still be marked unconfirmed.
+- When there are no usable lines, a review looks for changed paths. A short name can turn up in unrelated
+  output, and Git can quote a name with accents so it no longer matches.
 - Two review cleanups at once: if one cleanup (`doctor`, or a review starting) reads a review's record just as
   that review's runner dies, it can delete the record without ending the review agent's processes, which then run
   until they finish.

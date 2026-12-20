@@ -941,13 +941,116 @@ class PipelineTests(unittest.TestCase):
                 if name == "no tool events":
                     self.assertTrue(all(f["error"] == "the agent ran no tool that returned output" for f in run["finders"]))
 
+    def test_large_first_file_and_small_source_can_each_prove_a_read(self):
+        generated = [f"dependency-{i} = version-{i}" for i in range(650)]
+        code = [f"feature_flag_{i} = True" for i in range(3)]
+        (self.repo / "a.lock").write_text("\n".join(generated))
+        (self.repo / "z.py").write_text("\n".join(code))
+        self.commit_files()
+        for name, output in (("z.py", code), ("a.lock", generated)):
+            with self.subTest(name=name):
+                self.tool_results([("cat " + name, "\n".join(output))])
+                result, run = self.evidence_run(folder=self.base / name)
+                self.assertEqual((result.returncode, run["status"]), (0, "complete"))
+                expected = 3 if name == "z.py" else 494  # three other lines in calc.py and DESIGN.md
+                self.assertEqual([f["read_evidence"]["hits"] for f in run["finders"]], [expected] * 2)
+
+    def test_verifier_prioritizes_each_range_and_its_neighbors(self):
+        files = {path: [f"{path} entry number {n}" for n in range(1, 1501)] for path in ("a.py", "b.py")}
+        for path, lines in files.items():
+            (self.repo / path).write_text("\n".join(lines))
+        self.commit_files()
+        plan = dict(git_common_dir=self.repo, head="HEAD", witnesses=set(), witness_exclusions=[])
+        locations = ["a.py:850-853", "a.py:1234", "b.py:1010-1020", "b.py:1-950"]
+        witnesses = rv.verifier_witnesses(plan, {"locations": [rv.normalize_location(s) for s in locations]})
+        self.assertEqual(len(witnesses), 500)
+        for path, start, end in (("a.py", 849, 854), ("a.py", 1233, 1235), ("b.py", 1009, 1021)):
+            self.assertTrue(set(files[path][start - 1:end]) <= witnesses)
+        self.assertIn(files["b.py"][949], witnesses)
+
+    def test_claim_can_only_exclude_reads_after_it_was_sent(self):
+        code = (self.repo / "config.py").read_text()
+        self.env.update(FAKE_FINDER_ANSWER='{"findings": []}', FAKE_CLAUDE_FAILURE_ROLE="verifier")
+        for family in ("codex", "claude"):
+            for first in (True, False):
+                with self.subTest(family=family, first=first):
+                    reads = [[dict(command="cat config.py", name="Read", output=code, exit_code=0)], []]
+                    turns = json.dumps(reads if first else reads[::-1])
+                    self.env.update(FAKE_REVIEW_CODEX_COMMANDS_BY_TURN=turns, FAKE_CLAUDE_TOOL_RESULTS_BY_TURN=turns)
+                    folder = self.base / f"{family}-{first}"
+                    extra = self.extra(code, title="Empty configuration")
+                    result, run = self.run_tool("--finder", "claude:fake", "--no-open-finder", "--verifier-family",
+                                                family, "--extra-findings", str(extra), "--out", str(folder))
+                    self.assertEqual(run["finders"][0]["status"], "ok")
+                    check = run["groups"][0]["verification"]
+                    self.assertEqual((result.returncode, check["status"], check["read_evidence"]["hits"]),
+                                     (0, "ok", 3) if first else (1, "unconfirmed", 0))
+                    if not first:
+                        self.assertEqual(check["unconfirmed_verdict"]["verdict"], "CONFIRMED")
+                        report = (folder / "report.md").read_text()
+                        self.assertIn("**Unconfirmed verdict:** CONFIRMED", report)
+                        self.assertNotIn("## Confirmed", report)
+
+    def test_committed_context_works_without_cat_file_z(self):
+        quoted = self.change_output()
+        (self.repo / "docs/notes\nfile.md").write_text(quoted)
+        (self.repo / "docs/link").symlink_to("./notes\nfile.md")
+        self.commit_files()
+        original = rv.git_result
+
+        def older_git(repo, *args, **kwargs):
+            if "cat-file" in args and "-z" in args:
+                return subprocess.CompletedProcess(args, 129, b"", b"unknown option z")
+            return original(repo, *args, **kwargs)
+
+        with patch.object(rv, "git_result", older_git):
+            for path in ("docs/notes\nfile.md", "docs/link"):
+                self.assertEqual(rv.committed_blob(self.repo, "HEAD", path), quoted)
+            plan = dict(git_common_dir=self.repo, base="main", head="HEAD", scope_text="", history_text="",
+                        finders=[], context=[dict(path="docs/link", copy=None)])
+            rv.prepare_witnesses(plan)
+            tools = rv.ToolResults()
+            tools.add(quoted)
+            self.assertEqual(tools.evidence(plan["witnesses"])["hits"], 0)
+
+    def test_committed_context_read_error_stops_setup(self):
+        (self.repo / "docs/dead").symlink_to("missing")
+        self.commit_files()
+        result, run = self.evidence_run("--context", "docs/dead")
+        self.assertEqual((result.returncode, run), (2, None))
+        self.assertIn("docs/dead", result.stderr)
+
+    def test_undecodable_lines_do_not_raise_the_threshold(self):
+        (self.repo / "calc.py").write_bytes(b"valid_source_line = True\n" + b"x" * 550 + b"\xff\n")
+        self.commit_files()
+        plan = dict(git_common_dir=self.repo, base="HEAD^", head="HEAD", scope_text="", history_text="",
+                    finders=[], context=[])
+        rv.prepare_witnesses(plan)
+        candidates = rv.verifier_witnesses(plan, finding("f1", "calc.py", 2))
+        self.assertIn("valid_source_line = True", candidates)
+        self.assertNotIn("x" * 500, plan["witnesses"])
+        self.assertNotIn("x" * 500, candidates)
+
+    def test_prompted_binary_path_needs_an_independent_diff_header(self):
+        self.git("-C", str(self.repo), "branch", "-f", "main", "HEAD")
+        (self.repo / "live").write_bytes(b"\0\x01")
+        self.commit_files()
+        self.tool_results([("git branch", "* feature\n  live\n")])
+        result, run = self.evidence_run(folder=self.base / "branches")
+        self.assertEqual((result.returncode, run["status"]), (1, "partial"))
+        self.tool_results([("git diff", self.change_output())])
+        result, run = self.evidence_run("--context", "live", folder=self.base / "diff")
+        self.assertEqual((result.returncode, run["status"]), (0, "complete"))
+
     def test_a_context_file_quoting_the_diff_does_not_prove_a_read(self):
         self.brief.write_text(self.change_output())
         self.tool_results([("cat .review-context/1-brief.md", self.brief.read_text())])
         result, run = self.evidence_run("--context", str(self.brief))
         self.assertEqual((result.returncode, run["status"]), (1, "partial"))
         self.assertEqual(run["witness_kind"], "paths")
-        self.assertTrue(all(f["status"] == "unconfirmed" and f["read_evidence"]["hits"] == 0 for f in run["finders"]))
+        for finder in run["finders"]:
+            self.assertEqual((finder["status"], finder["read_evidence"]["hits"]), ("unconfirmed", 0))
+            self.assertIn("no usable witnesses", finder["error"])
 
     def test_long_lines_with_the_same_prefix_count_as_one_witness(self):
         prefix = "values = " + "x" * (500 - len("values = "))
@@ -993,6 +1096,12 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn("verdict", check)
         report = (self.base / "run/report.md").read_text()
         self.assertIn("**Check failed:** unconfirmed", report)
+        answer = check["unconfirmed_verdict"]
+        self.assertEqual(answer["verdict"], "NOT-AN-ISSUE")
+        self.assertIn("**Unconfirmed verdict:** NOT-AN-ISSUE", report)
+        self.assertIn(answer["summary"], report)
+        self.assertIn(answer["evidence"], report)
+        self.assertIn("· high · planted:", report)
         self.assertIn("0 not an issue", report)
         self.assertNotIn("## Not an issue", report)
         self.assertIn('"verdict": "NOT-AN-ISSUE"',

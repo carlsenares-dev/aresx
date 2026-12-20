@@ -221,7 +221,8 @@ class ToolFailureMixedRuns(ReviewRun):
         check, = self.checks(run)
         self.assert_unconfirmed_agent(run, check, reason)
         self.assertIn("**Check failed:**", report)
-        self.assertNotIn("UNSURE", report)
+        self.assertIn("**Unconfirmed verdict:** UNSURE (not counted)", report)
+        self.assertIn("0 unsure", report)
         self.assertNotIn("## Unsure", report)
         self.assert_incomplete(result, run, report, reason)
 

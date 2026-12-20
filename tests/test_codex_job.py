@@ -89,6 +89,31 @@ class Jobs(unittest.TestCase):
         self.assertEqual(job["state"], "starting")
         self.assertEqual(job["requests"][0]["state"], "queued")
 
+    def test_logs_escape_controls_and_shorten_only_plain_output(self):
+        self.start("--prompt", "finish", "--wait")
+        controls = "café\x1b[2J\r\n\x07\x9b31m\u202e"
+        rows = [dict(time="now", type="command", command="echo " + controls, output=output, exit_code=0)
+                for output in (controls, "head" + "x" * 5000, ["head" + "x" * 5000, "tail" * 1000])]
+        with (self.job / "events.jsonl").open("a") as log:
+            for row in rows:
+                print(json.dumps(row), file=log)
+        plain = self.cli("logs", "sample", "--tail", "3", "--follow")
+        self.assertEqual(len(plain.splitlines()), 3)
+        self.assertTrue(all(c.isprintable() or c == "\n" for c in plain))
+        self.assertIn("café", plain)
+        for line in plain.splitlines()[1:]:
+            self.assertIn("head", line)
+            self.assertIn("truncated", line)
+            self.assertLess(len(line), 500)
+        raw = self.cli("logs", "sample", "--tail", "3", "--json")
+        self.assertTrue(all(c.isprintable() or c == "\n" for c in raw))
+        self.assertEqual([json.loads(line) for line in raw.splitlines()], rows)
+
+    def test_readme_explains_review_log_retention_and_pruning(self):
+        readme = " ".join((ROOT / "README.md").read_text().split())
+        for phrase in ("job store", "review folder", "84 days", "codex-job prune --dry-run", "`codex-job prune`"):
+            self.assertIn(phrase, readme.partition("## Settings and limits")[2].partition("## Known limits")[0])
+
     def test_start_brief_steer_queue_wait_and_accounting(self):
         file = self.work / "brief"
         raw = "Review the café.\r\n".encode()

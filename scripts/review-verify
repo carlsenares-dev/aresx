@@ -10,7 +10,7 @@ Produces one report of checked results. Python 3.9+, standard library.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import concurrent.futures as cf
 from contextlib import ExitStack, nullcontext, suppress
 import datetime as dt
@@ -875,18 +875,27 @@ class ToolResults:
         if self.hint is None and hint.strip():
             self.hint = hint
 
-    def add(self, output, failed=False, detail=""):
+    def add(self, output, failed=False, detail="", *, turn=None):
         parts = output if isinstance(output, list) else [output]
         parts = [part for part in parts if isinstance(part, str) and part.strip()]
         self.count += bool(parts)
         if failed:
             self.note(next(iter(parts), detail))
         else:
-            self.outputs.extend(parts)
+            # Claude streams results during ask. Codex replays numbered turns from the job log.
+            if type(turn) is not int or not 1 <= turn <= len(self.prompts):
+                turn = len(self.prompts)
+            self.outputs.extend((turn, part) for part in parts)
 
     def evidence(self, witnesses):
-        eligible = [line for line in witnesses if not any(line in prompt for prompt in self.prompts)]
-        hits = sum(any(line in output for output in self.outputs) for line in eligible)
+        # Fix the threshold at the first prompt. A later quote can neither erase a hit
+        # nor lower the number of hits required to turn an earlier miss into proof.
+        eligible = [line for line in witnesses if not self.prompts or line not in self.prompts[0]]
+        hits = 0
+        for line in eligible:
+            quoted = next((n for n, prompt in enumerate(self.prompts, 1) if line in prompt), len(self.prompts) + 1)
+            if any(turn < quoted and line in output for turn, output in self.outputs):
+                hits += 1
         hint = clipped(" ".join(self.hint.splitlines()), 500) if self.hint else None
         return {"hits": hits, "needed": min(3, len(eligible)), "tool_results": self.count, "hint": hint}
 
@@ -897,7 +906,9 @@ def read_status(agent, witnesses):
     if needed and hits >= needed:
         return dict(status="ok", error=None, read_evidence=evidence)
     details = []
-    if not count:
+    if not needed:
+        message = "no usable witnesses remain after excluding supplied text and prompts"
+    elif not count:
         message = "the agent ran no tool that returned output"
     elif not hits:
         message = "no successful tool result contained any of the change"
@@ -1018,7 +1029,7 @@ class CodexAgent:
                 if status == "declined":
                     self.record["permission_denials"] = self.record.get("permission_denials", 0) + 1
                 failed = event.get("exit_code") != 0 or status not in (None, "completed")
-                self.tools.add(event.get("output"), failed, event.get("command", ""))
+                self.tools.add(event.get("output"), failed, event.get("command", ""), turn=event.get("turn"))
             elif event.get("type") == "error":
                 self.tools.note(event.get("error") or "")
         return self.tools.evidence(witnesses)
@@ -1320,7 +1331,7 @@ def run_finder(runner, finder, worktree):
                 remaining += ["First answer had malformed items the retry did not replace: " + "; ".join(problems)]
             findings += recovered
             problems = remaining
-        finder.update(read_status(agent, runner.plan["witnesses"]))
+        finder.update(read_status(agent, change_witnesses(runner.plan, prompt)))
         runner.log(f"{name}: {len(findings)} findings" + (", some items dropped" if problems else "")
                    + (f" · unconfirmed: {finder['error']}" if finder["status"] == "unconfirmed" else ""))
     except Cancelled:
@@ -1365,11 +1376,12 @@ def run_verifier(runner, group):
             prompt = verifier_claim_prompt(finding)
         verdict = ask_json(agent, prompt, lambda text, strict: parse_verdict(extract_json(text, "verdict"), strict),
                            "2-claim")
-        result.update(read_status(agent, verifier_witnesses(plan, finding)))
+        result.update(read_status(agent, verifier_witnesses(plan, finding, agent.tools.prompts[0])))
         if result["status"] == "ok":
             result.update(verdict)
             runner.log(f"{name}: {verdict['verdict']}")
         else:
+            result["unconfirmed_verdict"] = verdict
             runner.log(f"{name}: unconfirmed: {result['error']}")
     except Cancelled:
         result.update(status="cancelled", error="cancelled")
@@ -1555,74 +1567,134 @@ def load_extra(files):
     return extra
 
 
-def committed_blob(repo, head, path):
-    """Read the blob at head, following symlinks within the commit."""
-    try:
-        request = os.fsencode(f"{head}:{path}") + b"\0"
-    except UnicodeEncodeError:  # an invalid filename in a finding
-        return ""
-    result = git_result(repo, "cat-file", "--batch", "--follow-symlinks", "-z", input=request, text=False)
-    header, _, body = result.stdout.partition(b"\n")
-    fields = header.split()
-    if not result.returncode and len(fields) == 3 and fields[1] == b"blob" and fields[2].isdigit():
-        return body[:int(fields[2])].decode("utf-8", errors="replace")
-    return ""
+def committed_blob(repo, head, path, *, required=False):
+    """Look up literal names (even with newlines) and read by object ID. Stay inside the commit."""
+    original = path
+    seen = set()
+    while path not in seen and len(seen) < 40:
+        if not path or os.path.isabs(path) or ".." in Path(path).parts or "\0" in path:
+            break
+        seen.add(path)
+        try:
+            entry = git_result(repo, "--literal-pathspecs", "ls-tree", "-z", head, "--", path, text=False)
+        except UnicodeEncodeError:  # an invalid filename in a finding
+            break
+        if entry.returncode:
+            raise SetupError(f"git ls-tree {path!r}: {os.fsdecode(entry.stderr).strip() or entry.returncode}")
+        metadata, _, name = entry.stdout.partition(b"\t")
+        if name != os.fsencode(path) + b"\0":
+            break
+        mode, kind, oid = metadata.split()
+        if kind != b"blob":
+            break
+        result = git_result(repo, "cat-file", "blob", oid.decode("ascii"), text=False)
+        if result.returncode:
+            raise SetupError(f"git cat-file {path!r}: {os.fsdecode(result.stderr).strip() or result.returncode}")
+        if mode != b"120000":
+            return result.stdout.decode("utf-8", errors="replace")
+        path = os.path.normpath(os.path.join(os.path.dirname(path), os.fsdecode(result.stdout)))
+    if required:
+        raise SetupError(f"cannot read committed context file {original!r} at {head[:12]}")
+    return ""  # A location can refer to a removed file.
 
 
-def diff_lines(diff):
+def diff_lines(patch):
     in_hunk = False
-    for line in diff.split("\n"):
-        if line.startswith("diff --git "):
-            in_hunk = False
-        elif line.startswith("@@ "):
+    for line in patch.split("\n"):
+        if line.startswith("@@ "):
             in_hunk = True
         elif in_hunk and line.startswith(("+", "-")):
-            yield line[1:].strip()
+            yield line[1:]
 
 
-def choose_witnesses(candidates, excluded, length_floor, *, max_length=None):
+def choose_witnesses(groups, excluded, already=(), limit=WITNESS_MAX):
+    """Give each file or cited range one new usable line per round until the budget runs out."""
+    pending = deque(map(iter, groups))
     witnesses = set()
-    for line in candidates:
-        witness = line[:max_length]
-        if (len(witness) >= length_floor and witness not in witnesses
-                and not any(witness in text for text in excluded)):
-            witnesses.add(witness)
-            if len(witnesses) == WITNESS_MAX:
+    while pending and len(witnesses) < limit:
+        group = pending.popleft()
+        for line in group:
+            witness = line.strip()[:WITNESS_MAX_LENGTH]
+            if (len(witness) >= WITNESS_MIN_LENGTH and "\ufffd" not in line
+                    and witness not in witnesses and witness not in already
+                    and not any(witness in text for text in excluded)):
+                witnesses.add(witness)
+                pending.append(group)
                 break
     return witnesses
 
 
 def prepare_witnesses(plan):
     repo, base, head = plan["git_common_dir"], plan["base"], plan["head"]
-    excluded = [plan["scope_text"], plan["history_text"], *(finder_prompt(plan, f) for f in plan["finders"])]
+    excluded = [plan["scope_text"], plan["history_text"]]
     for item in plan["context"]:
         if item["copy"]:
             text = Path(item["copy"]).read_text(encoding="utf-8", errors="replace")
         else:
-            text = committed_blob(repo, head, item["path"])
+            text = committed_blob(repo, head, item["path"], required=True)
         excluded.append(text)
     diff = git_result(repo, "diff", "-U0", "--no-ext-diff", "--no-textconv", "--no-color", base, head, text=False)
     if diff.returncode:
         raise SetupError(f"git diff: {os.fsdecode(diff.stderr).strip() or diff.returncode}")
-    witnesses = choose_witnesses(diff_lines(diff.stdout.decode("utf-8", errors="replace")), excluded,
-                                 WITNESS_MIN_LENGTH, max_length=WITNESS_MAX_LENGTH)
+    patches = re.split(r"^diff --git ", diff.stdout.decode("utf-8", errors="replace"), flags=re.M)[1:]
+    witnesses = choose_witnesses((diff_lines(patch) for patch in patches), excluded)
     kind = "lines"
     if not witnesses:
         paths = git_result(repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, head, text=False)
         if paths.returncode:
             raise SetupError(f"git diff --name-only: {os.fsdecode(paths.stderr).strip() or paths.returncode}")
-        witnesses = choose_witnesses(os.fsdecode(paths.stdout).split("\0"), excluded, 1)
+        # A short name such as "main" by itself is too easy to find in unrelated output.
+        for path in os.fsdecode(paths.stdout).split("\0"):
+            if (len(path) >= 5 and path.isprintable() and "\ufffd" not in path
+                    and not any(path in text for text in excluded)):
+                witnesses.add(path)
+                if len(witnesses) == WITNESS_MAX:
+                    break
         kind = "paths"
     plan.update(witnesses=witnesses, witness_kind=kind, witness_exclusions=excluded)
+    if kind == "paths":
+        plan["diff_headers"] = ["diff --git " + patch.partition("\n")[0] for patch in patches]
 
 
-def verifier_witnesses(plan, finding):
-    paths = dict.fromkeys(loc["path"] for loc in finding["locations"])
-    lines = (line.strip() for path in paths
-             if not Path(path).is_absolute() and ".." not in Path(path).parts and "\0" not in path
-             for line in committed_blob(plan["git_common_dir"], plan["head"], path).split("\n"))
-    return plan["witnesses"] | choose_witnesses(lines, plan["witness_exclusions"], WITNESS_MIN_LENGTH,
-                                                max_length=WITNESS_MAX_LENGTH)
+def change_witnesses(plan, prompt):
+    witnesses = {w for w in plan["witnesses"] if w not in prompt}
+    if not witnesses and plan.get("diff_headers"):
+        # A prompt can name every changed path, especially for a verifier. Require the
+        # actual Git header in that case, and never accept a header copied from context.
+        for header in plan["diff_headers"]:
+            if ("\ufffd" not in header and header not in prompt
+                    and not any(header in text for text in plan["witness_exclusions"])):
+                witnesses.add(header)
+                if len(witnesses) == WITNESS_MAX:
+                    break
+    return witnesses
+
+
+def cited_lines(lines, start, end):
+    """Include both ends even for a range longer than the budget, then three lines either side."""
+    left, right = start - 1, min(len(lines), end) - 1
+    while left <= right:
+        yield lines[left]
+        if right > left:
+            yield lines[right]
+        left, right = left + 1, right - 1
+    yield from lines[max(0, start - 4):start - 1]
+    yield from lines[end:end + 3]
+
+
+def verifier_witnesses(plan, finding, prompt=""):
+    change = change_witnesses(plan, prompt)
+    excluded = [*plan["witness_exclusions"], prompt]
+    files, ranges = {}, []
+    for loc in finding["locations"]:
+        path = loc["path"]
+        if path not in files:
+            files[path] = committed_blob(plan["git_common_dir"], plan["head"], path).split("\n")
+        if start := loc.get("start_line"):
+            ranges.append(cited_lines(files[path], start, loc.get("end_line") or start))
+    nearby = choose_witnesses(ranges, excluded, change)
+    rest = choose_witnesses(files.values(), excluded, change | nearby, WITNESS_MAX - len(nearby))
+    return change | nearby | rest
 
 
 def prepare(args):
@@ -1775,6 +1847,11 @@ def item_lines(group, run):
             lines += [f"  - {o}" for o in v["other_issues"]]
     elif v.get("status") == "unconfirmed":
         lines.append(f"- **Check failed:** unconfirmed: {v['error']}")
+        if answer := v.get("unconfirmed_verdict"):
+            lines.append(f"- **Unconfirmed verdict:** {answer['verdict']} (not counted)")
+            lines.append(f"- **Verifier:** {answer['summary']}")
+            if answer["evidence"]:
+                lines += ["- **Evidence:**", "", fence(answer["evidence"]), ""]
     elif v:
         lines.append(f"- **Check {v.get('status')}:** {v.get('error')}")
     else:

@@ -451,10 +451,22 @@ def wait_for(path, timeout, as_json, run=None, job_id=None):
 
 def print_event(row, as_json):
     if as_json:
-        emit(row)
+        # Escape even C1 controls while preserving every field for readers of JSON logs.
+        print(json.dumps(row), flush=True)
         return
-    fields = [f"{k}={v}" for k, v in row.items() if k not in ("time", "type") and v is not None]
-    print(row["time"], row["type"], *fields, flush=True)
+
+    def plain(value):
+        return "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(value))
+
+    fields = []
+    for key, value in row.items():
+        if key in ("time", "type") or value is None:
+            continue
+        text = plain(value)
+        if key == "output" and len(text) > 240:
+            text = text[:240] + " [truncated]"
+        fields.append(f"{plain(key)}={text}")
+    print(plain(row["time"]), plain(row["type"]), *fields, flush=True)
 
 
 def logs(path, args):
