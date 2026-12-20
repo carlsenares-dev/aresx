@@ -47,6 +47,54 @@ def finding(finder, path, start=None, end=None, kind="bug", title="t", claim="c"
 
 
 class SpecTests(unittest.TestCase):
+    def test_linux_npm_codex_profile_reads_only_the_native_bundle(self):
+        for layout in ("adjacent dependency", "nested dependency", "bundled"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as folder:
+                home = Path(folder).resolve()
+                prefix = home / ".nvm/versions/node/current"
+                modules = prefix / "lib/node_modules"
+                package = modules / "@openai/codex"
+                launcher = package / "bin/codex.js"
+                launcher.parent.mkdir(parents=True)
+                launcher.write_text("#!/usr/bin/env node\n")
+                launcher.chmod(0o755)
+                (package / "package.json").write_text('{"name": "@openai/codex"}')
+                link = prefix / "bin/codex"
+                link.parent.mkdir()
+                link.symlink_to(launcher)
+
+                if layout == "bundled":
+                    native = package
+                else:
+                    dependencies = modules if layout == "adjacent dependency" else package / "node_modules"
+                    native = dependencies / "@openai/codex-linux-x64"
+                    native.mkdir(parents=True)
+                    (native / "package.json").write_text('{"name": "@openai/codex"}')
+                vendor = native / "vendor"
+                bundle = vendor / "x86_64-unknown-linux-musl"
+                binary = bundle / "bin/codex"
+                binary.parent.mkdir(parents=True)
+                binary.write_text("#!/bin/sh\n")
+                binary.chmod(0o755)
+                (bundle / "codex-package.json").write_text("{}")
+                (bundle / "codex-path").mkdir()
+                (bundle / "codex-path/rg").touch()
+                wrong = vendor / "aarch64-unknown-linux-musl"
+                (wrong / "bin").mkdir(parents=True)
+                (wrong / "bin/codex").touch()
+
+                env = {"HOME": str(home), "PATH": str(link.parent)}
+                args = ("finder", home / "repo", home / "scratch", [])
+                with patch.dict(os.environ, env, clear=True), patch("platform.machine", return_value="x86_64"):
+                    with patch.object(rv.processes, "MAC", False):
+                        config = rv.codex_permissions(*args)[-1]
+                    with patch.object(rv.processes, "MAC", True):
+                        mac_config = rv.codex_permissions(*args)[-1]
+                self.assertIn(f'"{bundle}"="read"', config)
+                for path in (prefix, modules, package, native, vendor, wrong, launcher):
+                    self.assertNotIn(f'"{path}"=', config)
+                self.assertNotIn(f'"{bundle}"=', mac_config)
+
     def test_linux_codex_profile_reads_the_resolved_installation(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder).resolve()
@@ -793,6 +841,57 @@ class PipelineTests(unittest.TestCase):
         self.env["FAKE_CLAUDE_TOOL_FAILURE"] = json.dumps(
             dict(name="Bash", input={"command": "git diff HEAD^"}, error=reason))
         self.assert_review_tool_failure("claude", reason, "sonnet")
+
+    def test_findings_from_a_finder_with_tool_failure_are_still_verified(self):
+        for family in ("codex", "claude"):
+            with self.subTest(family=family):
+                if family == "codex":
+                    reason = "bwrap: setting up uid map: Permission denied"
+                    self.env.pop("REVIEW_VERIFY_CODEX_JOB")
+                    self.env.update(CODEX_BIN=str(ROOT / "tests/fake-codex.py"), FAKE_CODEX=str(self.state),
+                                    CODEX_HOME=str(self.base / "codex-home"), ARESX_JOBS_DIR=str(self.base / "jobs"),
+                                    FAKE_CODEX_REVIEW="1", FAKE_CODEX_COMMAND_ROLE="finder",
+                                    FAKE_CODEX_COMMAND=json.dumps(dict(
+                                        command="git diff", exitCode=1, status="failed", aggregatedOutput=reason)),
+                                    FAKE_CODEX_FINDINGS=json.dumps({"findings": [
+                                        {"kind": "bug", "title": "Average uses the wrong divisor",
+                                         "claim": "The divisor is one too small.",
+                                         "severity": "high", "locations": ["calc.py:3"]}]}))
+                else:
+                    reason = "Read tool call denied"
+                    self.env.update(FAKE_BAD_SIBLING="1", FAKE_CLAUDE_FAILURE_ROLE="finder",
+                                    FAKE_CLAUDE_DENIALS=json.dumps([
+                                        {"tool_name": "Read", "tool_use_id": "read",
+                                         "tool_input": {"file_path": "calc.py"}}]))
+                model = "luna" if family == "codex" else "sonnet"
+                folder = self.base / f"report-{family}"
+                result, _ = self.run_tool("--finder", f"{family}:{model}", "--verifier-family", "claude",
+                                          "--verify-max", "1", "--single-turn", "--out", str(folder))
+                run = json.loads((folder / "report.json").read_text())
+                finder, = run["finders"]
+                self.assertEqual((result.returncode, run["status"], finder["status"]), (1, "partial", "failed"))
+                self.assertIn(reason, finder["error"])
+                self.assertEqual(finder["findings"], 1)
+                group, = run["groups"]
+                self.assertEqual(group["members"][0]["finder"], finder["name"])
+                self.assertEqual(group["verification"]["verdict"], "CONFIRMED")
+
+    def test_codex_sandbox_reexec_failure_suggests_the_native_binary(self):
+        reason = "bwrap: execvp /example/native/codex: No such file or directory"
+        wrapper = self.base / "bin/wrapper"
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{ROOT / "tests/fake-codex.py"}" "$@"\n')
+        wrapper.chmod(0o755)
+        del self.env["REVIEW_VERIFY_CODEX_JOB"]
+        self.env.update(CODEX_BIN=str(wrapper), FAKE_CODEX=str(self.state), CODEX_HOME=str(self.base / "codex-home"),
+                        ARESX_JOBS_DIR=str(self.base / "jobs"), FAKE_CODEX_REVIEW="1",
+                        FAKE_CODEX_COMMAND=json.dumps(dict(command="git diff", exitCode=1, status="failed",
+                                                           aggregatedOutput=reason)))
+        result, run = self.run_tool("--finder", "codex:luna", "--verify-max", "0")
+        self.assertEqual((result.returncode, run["status"]), (1, "partial"))
+        message = run["finders"][0]["error"]
+        self.assertIn(reason, message)
+        self.assertIn("point CODEX_BIN or PATH at the native Codex binary", message)
+        self.assertIn(message, (self.base / "run/report.md").read_text())
 
     def test_review_agents_use_the_callers_umask(self):
         self.env["FAKE_AGENT_UMASK_PROBE"] = "1"

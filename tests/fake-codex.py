@@ -59,12 +59,21 @@ def fork_sleepers():
         os.execve("/bin/sleep", ["sleep", "120"], {})
 
 
+def commands():
+    """The turn's command events. FAKE_CODEX_COMMAND changes the default one, or is a list of several; with
+    FAKE_CODEX_COMMAND_ROLE (finder or verifier) only in that kind of review worktree."""
+    command = dict(type="commandExecution", command="echo fixture", exitCode=0)
+    role = os.environ.get("FAKE_CODEX_COMMAND_ROLE")
+    if "FAKE_CODEX_COMMAND" not in os.environ or (
+            role and role != ("finder" if Path.cwd().name == "finders" else "verifier")):
+        return [command]
+    changes = json.loads(os.environ["FAKE_CODEX_COMMAND"])
+    return [dict(command, **change) for change in (changes if isinstance(changes, list) else [changes])]
+
+
 def complete(text, outcome):
     global turn
-    command = dict(type="commandExecution", command="echo fixture", exitCode=0)
-    if "FAKE_CODEX_COMMAND" in os.environ:
-        command.update(json.loads(os.environ["FAKE_CODEX_COMMAND"]))
-    for item in (command,
+    for item in (*commands(),
                  dict(type="fileChange", changes=[dict(path="sample.txt")]),
                  dict(type="agentMessage", phase="final_answer", text=text)):
         notify("item/completed", threadId=thread, turnId=turn, item=item)
@@ -174,7 +183,7 @@ for line in sys.stdin:
         if text.startswith("finish") or text == "fail":
             end = text
         if "FAKE_CODEX_REVIEW" in os.environ:
-            end = ('{"findings": []}' if Path.cwd().name == "finders"
+            end = (os.environ.get("FAKE_CODEX_FINDINGS", '{"findings": []}') if Path.cwd().name == "finders"
                    else '{"verdict": "UNSURE", "summary": "It could go either way."}')
     elif method == "turn/steer":
         assert p["expectedTurnId"] == turn

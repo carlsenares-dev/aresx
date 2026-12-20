@@ -207,17 +207,32 @@ def claude(args):
                         "output_tokens": 300}}
     if "FAKE-DENIED-TOOL" in prompt:
         result["permission_denials"] = [{"tool_name": "Edit", "tool_use_id": "test", "tool_input": {}}]
-    tool_failure = os.environ.get("FAKE_CLAUDE_TOOL_FAILURE")
+    # FAKE_CLAUDE_TOOL_FAILURE: one tool use, or a list (an entry without "error" succeeds with its "output").
+    # FAKE_CLAUDE_DENIALS: entries added to the result's permission_denials.
+    # FAKE_CLAUDE_FAILURE_ROLE (finder or verifier): both only in that kind of review worktree.
+    # In both, @CWD@ stands for the agent's worktree.
+    here = json.dumps(os.getcwd())[1:-1]
+    tool_failure = os.environ.get("FAKE_CLAUDE_TOOL_FAILURE", "").replace("@CWD@", here)
+    denials = os.environ.get("FAKE_CLAUDE_DENIALS", "").replace("@CWD@", here)
+    role = os.environ.get("FAKE_CLAUDE_FAILURE_ROLE")
+    if role and role != ("finder" if Path.cwd().name == "finders" else "verifier"):
+        tool_failure = denials = None
+    if denials:
+        result["permission_denials"] = [*result.get("permission_denials", []), *json.loads(denials)]
     if tool_failure:
         result["result"] = ('{"findings": []}' if Path.cwd().name == "finders"
                             else '{"verdict": "UNSURE", "summary": "It could go either way."}')
     if option(args, "--output-format") == "stream-json" and tool_failure:
-        use = json.loads(tool_failure)
-        error = use.pop("error")
-        print(json.dumps({"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "id": "test-read", **use}]}}))
-        print(json.dumps({"type": "user", "message": {"content": [
-            {"type": "tool_result", "tool_use_id": "test-read", "is_error": True, "content": error}]}}))
+        uses = json.loads(tool_failure)
+        for n, use in enumerate(uses if isinstance(uses, list) else [uses]):
+            use, use_id = dict(use), "test-read" if n == 0 else f"test-read-{n}"
+            error = use.pop("error", None)
+            output = use.pop("output", "ok")
+            print(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": use_id, **use}]}}))
+            print(json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": use_id, "is_error": error is not None,
+                 "content": output if error is None else error}]}}))
     print(json.dumps(result))
     return 0 if outcome == "ok" else 1
 

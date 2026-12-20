@@ -19,6 +19,7 @@ import glob
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -72,7 +73,7 @@ CLAUDE_TOOL_CONFIG_ERROR = re.compile(
     r"\(sandbox\.failIfUnavailable\) and stopped being available)\b",
     re.IGNORECASE,
 )
-CLAUDE_TOOL_DENIAL = re.compile(r"\btool call (?:was )?denied\b", re.IGNORECASE)
+CLAUDE_TOOL_DENIAL = re.compile(r"\b(?:tool call (?:was )?denied|Claude requested permissions?)\b", re.IGNORECASE)
 COMMAND_LAUNCH_ERROR = re.compile(
     r"^(?:bwrap|sandbox-exec|socat):|^(?:Error: )?Exit code (?:126|127)\b|\bcommand not found\s*$|"
     r"\b(?:failed|unable) to (?:spawn|launch|execute)\b|\bspawn\b.*\b(?:ENOENT|EACCES|EPERM)\b|"
@@ -81,8 +82,10 @@ COMMAND_LAUNCH_ERROR = re.compile(
 )
 READ_COMMAND = re.compile(r"""(?:^|[\s'"/])(?:git\s+(?:diff|log|show|blame|grep|ls-files|status)|"""
                           r"cat|grep|rg|sed|head|tail)(?=\s|$)")
-READ_ERROR = re.compile(r"\bfatal:|permission denied|operation not permitted|no such file or directory",
-                        re.IGNORECASE)
+ACCESS_ERROR = re.compile(r"\b(?:EACCES|EPERM):|\b(?:permission denied|access denied|operation not permitted)\b",
+                          re.IGNORECASE)
+GIT_REPOSITORY_ERROR = re.compile(r"^fatal: (?:not a git repository|detected dubious ownership|unable to read tree)\b",
+                                 re.IGNORECASE)
 
 
 class SetupError(Exception):
@@ -95,6 +98,14 @@ class ParseError(Exception):
 
 class AgentError(Exception):
     pass
+
+
+class ToolError(AgentError):
+    """A tool failure in a turn that also returned an answer."""
+
+    def __init__(self, message, answer):
+        super().__init__(message)
+        self.answer = answer
 
 
 class Cancelled(Exception):
@@ -629,6 +640,29 @@ def toml_string(text):
     return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
+def codex_npm_bundle(launcher):
+    """Find the native bundle used by the official npm launcher on Linux."""
+    if launcher.parts[-4:] != ("@openai", "codex", "bin", "codex.js"):
+        return None
+    package = launcher.parent.parent
+    arch = platform.machine()
+    platform_package = {"x86_64": "codex-linux-x64", "aarch64": "codex-linux-arm64"}.get(arch)
+    if not platform_package or not (package / "package.json").is_file():
+        return None
+    # The launcher resolves the platform dependency via Node's ancestor node_modules lookup.
+    # The dependency can be nested under @openai/codex or hoisted beside it.
+    for parent in launcher.parents:
+        dependency = parent / "node_modules" / "@openai" / platform_package
+        if parent.name != "node_modules" and (dependency / "package.json").is_file():
+            package = dependency
+            break
+    bundle = (package / "vendor" / f"{arch}-unknown-linux-musl").resolve()
+    binary = bundle / "bin/codex"
+    if binary.is_file() and binary.resolve().is_relative_to(bundle) and not Path.home().resolve().is_relative_to(bundle):
+        return bundle
+    return None
+
+
 def codex_permissions(role, worktree, temp, git_dirs):
     """-c overrides that run a Codex review agent under its own permission profile. Codex's -s modes limit only
     writes; this limits reads as well: the worktree (where the context files are copied too), git's folders, the
@@ -643,8 +677,10 @@ def codex_permissions(role, worktree, temp, git_dirs):
         with suppress(processes.JobError):
             exe = Path(codex_side.binary()).resolve()
             package = exe.parent.parent
-            if (exe.parent.name == "bin" and (package / "codex-package.json").is_file()
-                    and not Path.home().resolve().is_relative_to(package)):
+            if bundle := codex_npm_bundle(exe):
+                entries[str(bundle)] = "read"
+            elif (exe.parent.name == "bin" and (package / "codex-package.json").is_file()
+                  and not Path.home().resolve().is_relative_to(package)):
                 entries[str(package)] = "read"
             else:
                 entries[str(exe)] = "read"
@@ -861,7 +897,10 @@ class CodexAgent:
             raise AgentError(f"turn {data.get('state')}: {data.get('error') or 'no error message'}")
         text = Path(data["report"]).read_text() if data.get("report") else ""
         self.runner.write(f"outputs/{name}-{tag}.txt", text)
-        self.check_tools()
+        try:
+            self.check_tools()
+        except AgentError as error:
+            raise ToolError(str(error), text) from error
         return text
 
     def check_tools(self):
@@ -887,6 +926,8 @@ class CodexAgent:
             else:
                 continue
             if error:
+                if "bwrap: execvp " in error:
+                    error += ". If Codex uses an unsupported launcher, point CODEX_BIN or PATH at the native Codex binary."
                 raise AgentError(error)
 
     def exists(self):
@@ -937,8 +978,10 @@ class CodexAgent:
 
 def command_failure(command, output, code=None, status=None):
     """Command infrastructure or read failures. Ordinary nonzero test and search results are review evidence."""
+    reads = READ_COMMAND.search(command)
     for line in output.splitlines():
-        if COMMAND_LAUNCH_ERROR.search(line.strip()) or (READ_COMMAND.search(command) and READ_ERROR.search(line)):
+        line = line.strip()
+        if COMMAND_LAUNCH_ERROR.search(line) or (reads and (ACCESS_ERROR.search(line) or GIT_REPOSITORY_ERROR.match(line))):
             return f"Command failed: {clipped(line, 500)}"
     if code in (126, 127) or status == "declined" or (status == "failed" and code is None):
         detail = clipped(output, 500) if output.strip() else clipped(command, 500)
@@ -983,9 +1026,13 @@ def claude_turn_result(out, worktree):
                 if isinstance(output, list):
                     output = "\n".join(part.get("text", "") for part in output if part.get("type") == "text")
                 if use.get("name") == "Bash":
-                    failure = command_failure(use["input"].get("command", ""), output)
-                elif claude_read_in_worktree(use, worktree):
-                    failure = f"{use['name']} failed: {clipped(output, 500) or 'no error message'}"
+                    command = use["input"].get("command", "")
+                    failure = command_failure(command, output)
+                    if not failure and READ_COMMAND.search(command) and CLAUDE_TOOL_DENIAL.search(output):
+                        failure = f"Bash tool call denied: {clipped(output, 500)}"
+                elif (claude_read_in_worktree(use, worktree)
+                      and (ACCESS_ERROR.search(output) or CLAUDE_TOOL_DENIAL.search(output))):
+                    failure = f"{use['name']} failed: {clipped(output, 500)}"
     if result is None:
         raise ValueError("Claude did not emit a result")
     return result, failure
@@ -1123,15 +1170,14 @@ class ClaudeAgent:
         denials = data.get("permission_denials") or []
         self.record["permission_denials"] += len(denials) or sum(
             bool(CLAUDE_TOOL_DENIAL.search(line)) for line in err.splitlines())
-        if config_error:
-            raise AgentError(config_error)
-        if tool_error:
-            raise AgentError(tool_error)
+        if config_error or tool_error:
+            raise ToolError(config_error or tool_error, text)
         for denial in denials:
             tool, inputs = denial.get("tool_name"), denial.get("tool_input") or {}
             if (claude_read_in_worktree({"name": tool, "input": inputs}, self.worktree)
                     or (tool == "Bash" and READ_COMMAND.search(inputs.get("command", "")))):
-                raise AgentError(f"{tool} tool call denied: {clipped(json.dumps(inputs, ensure_ascii=False), 500)}")
+                detail = clipped(json.dumps(inputs, ensure_ascii=False), 500)
+                raise ToolError(f"{tool} tool call denied: {detail}", text)
         if data.get("is_error") or data.get("subtype") != "success":
             raise AgentError(f"{data.get('subtype') or 'error'}: {text.strip()[-500:]}")
         if result["exit"]:
@@ -1221,6 +1267,11 @@ def run_finder(runner, finder, worktree):
     except Cancelled:
         finder.update(status="cancelled", error="cancelled")
     except Exception as error:
+        if isinstance(error, ToolError):
+            with suppress(ParseError):
+                reported, invalid = parse(error.answer)
+                findings += [item for item in reported if item not in findings]
+                problems += invalid
         message = str(error) if isinstance(error, (AgentError, ParseError)) else f"internal error: {error!r}"
         fail_finder(finder, message)
         runner.log(f"{name}: failed: {message}")
