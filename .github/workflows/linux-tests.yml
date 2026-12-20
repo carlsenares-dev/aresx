@@ -1,0 +1,56 @@
+name: Linux tests
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/linux-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.x']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.9
+        if: matrix.python == '3.9'
+        shell: bash
+        run: |
+          # GitHub's last 3.9 build targets Ubuntu 24.04. Install it at its compiled-in prefix.
+          archive="$RUNNER_TEMP/python-3.9.25-linux-24.04-x64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://github.com/actions/python-versions/releases/download/3.9.25-19039189640/python-3.9.25-linux-24.04-x64.tar.gz
+          printf '%s  %s\n' 3f3be0babc02c5c457df8546207c7bea3844c3eef21cb037485ef83c59118cbd "$archive" | sha256sum --check
+          prefix="$RUNNER_TOOL_CACHE/Python/3.9.25/x64"
+          mkdir -p "$prefix"
+          tar -xzf "$archive" -C "$prefix"
+          test -x "$prefix/bin/python3.9"
+          ln -sf python3.9 "$prefix/bin/python"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.python == '3.x'
+        with:
+          python-version: '3.x'
+          check-latest: true
+
+      - name: Run the test suite
+        shell: bash
+        run: |
+          python --version
+          command -v git ps python3
+          compgen -G 'tests/test_*.py' > /dev/null
+          python -m unittest discover -s tests -v

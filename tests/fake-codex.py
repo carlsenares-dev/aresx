@@ -200,6 +200,10 @@ for line in sys.stdin:
             write({"id": data["id"], "error": {"message": "no active turn to interrupt"}})
             continue
         assert p["turnId"] == turn
+        if (base / "interrupt-before-reply").exists():
+            complete("interrupt", "interrupted")
+            notify("account/rateLimits/updated", rateLimits=rates)
+            continue  # Keep the connection open with the interrupt reply still pending.
         end = "interrupt"
     elif method == "account/rateLimits/read":
         if (base / "no-limits").exists():
