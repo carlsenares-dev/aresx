@@ -64,6 +64,8 @@ CLAIM_MAX = 1200
 SCOPE_MAX = 30000
 WITNESS_MAX = 500
 WITNESS_MIN_LENGTH = 12
+# Keep the start of long lines small enough for truncated Read results and Codex log slices.
+WITNESS_MAX_LENGTH = 500
 CONTEXT_DIR = ".review-context"  # external context files are copied into each worktree here
 GIT_READ = ("Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git blame:*)",
             "Bash(git grep:*)", "Bash(git ls-files:*)", "Bash(git status:*)")
@@ -683,7 +685,32 @@ def codex_install_path(exe):
         return exe
 
 
-def codex_permissions(role, worktree, temp, git_dirs):
+def codex_review_install():
+    with suppress(processes.JobError, OSError, RuntimeError):
+        exe = Path(codex_side.binary()).resolve()
+        return exe, None if processes.MAC else codex_install_path(exe)
+    return None, None
+
+
+def codex_reexec_hint(hint, exe, install):
+    prefix = "bwrap: execvp "
+    for line in (hint or "").splitlines():
+        line = line.lstrip()
+        if not line.startswith(prefix):
+            continue
+        target = line[len(prefix):].rsplit(": ", 1)[0]
+        if not os.path.isabs(target):
+            continue
+        with suppress(OSError, RuntimeError, ValueError):
+            path = Path(target).resolve()
+            if path == exe:
+                return True
+            if install and (install in path.parents if install.is_dir() else path == install):
+                return True
+    return False
+
+
+def codex_permissions(role, worktree, temp, git_dirs, *, installation=None):
     """-c overrides that run a Codex review agent under its own permission profile. Codex's -s modes limit only
     writes; this limits reads as well: the worktree (where the context files are copied too), git's folders, the
     agent's own temp folder, the folders on PATH and the system folders Codex's `:minimal` set holds. Only a
@@ -694,9 +721,9 @@ def codex_permissions(role, worktree, temp, git_dirs):
     if not processes.MAC:
         # Bubblewrap re-executes Codex by its real path. Standalone packages keep helper binaries and rg
         # relative to that path, so include the individual package, including its bin, resources and PATH.
-        with suppress(processes.JobError):
-            exe = Path(codex_side.binary()).resolve()
-            entries[str(codex_install_path(exe))] = "read"
+        _, grant = installation if installation is not None else codex_review_install()
+        if grant:
+            entries[str(grant)] = "read"
     entries[str(worktree)] = "write" if role == "verifier" else "read"
     entries[str(worktree / ".git")] = "read"
     entries[str(Path(temp).resolve())] = "write"
@@ -846,7 +873,7 @@ class ToolResults:
 
     def note(self, hint):
         if self.hint is None and hint.strip():
-            self.hint = clipped(" ".join(hint.splitlines()), 500)
+            self.hint = hint
 
     def add(self, output, failed=False, detail=""):
         parts = output if isinstance(output, list) else [output]
@@ -860,7 +887,8 @@ class ToolResults:
     def evidence(self, witnesses):
         eligible = [line for line in witnesses if not any(line in prompt for prompt in self.prompts)]
         hits = sum(any(line in output for output in self.outputs) for line in eligible)
-        return {"hits": hits, "needed": min(3, len(eligible)), "tool_results": self.count, "hint": self.hint}
+        hint = clipped(" ".join(self.hint.splitlines()), 500) if self.hint else None
+        return {"hits": hits, "needed": min(3, len(eligible)), "tool_results": self.count, "hint": hint}
 
 
 def read_status(agent, witnesses):
@@ -872,7 +900,7 @@ def read_status(agent, witnesses):
     if not count:
         message = "the agent ran no tool that returned output"
     elif not hits:
-        message = "no tool result contained any of the change"
+        message = "no successful tool result contained any of the change"
         details.append(f"0 of {plural(count, 'result')}")
     else:
         message = "too little of the change appeared in tool results"
@@ -881,7 +909,7 @@ def read_status(agent, witnesses):
         details.append(f"first failure: {hint}")
     if details:
         message += f" ({'; '.join(details)})"
-    if hint and "bwrap: execvp " in hint:
+    if isinstance(agent, CodexAgent) and codex_reexec_hint(agent.tools.hint, *agent.installation):
         message += ". If Codex uses an unsupported launcher, point CODEX_BIN or PATH at the native Codex binary."
     return dict(status="unconfirmed", error=message, read_evidence=evidence)
 
@@ -897,6 +925,7 @@ class CodexAgent:
                        "ended": None, "tokens": None, "cost_usd": None, "status": "running", "error": None}
         runner.agents.append(self.record)
         self.tools = ToolResults()
+        self.installation = codex_review_install()
         self.started = False  # a start was sent, so the job may exist
         self.confirmed = False  # codex-job confirmed the start
         # The agent's own temp folder (TMPDIR), as Claude agents have; its permission profile can write only there.
@@ -927,7 +956,8 @@ class CodexAgent:
             plan = self.runner.plan
             args = ["start", self.label, "-C", str(self.worktree), "-m", self.record["model"], "--brief", str(path),
                     *limit, *codex_permissions(self.role, self.worktree, self.temp,
-                                               [plan["git_common_dir"], plan["source_objects"]])]
+                                               [plan["git_common_dir"], plan["source_objects"]],
+                                               installation=self.installation)]
             if self.record["effort"]:
                 args += ["--effort", self.record["effort"]]
             if self.runner.args.lead:
@@ -1550,11 +1580,13 @@ def diff_lines(diff):
             yield line[1:].strip()
 
 
-def choose_witnesses(candidates, excluded, length_floor):
+def choose_witnesses(candidates, excluded, length_floor, *, max_length=None):
     witnesses = set()
     for line in candidates:
-        if len(line) >= length_floor and line not in witnesses and not any(line in text for text in excluded):
-            witnesses.add(line)
+        witness = line[:max_length]
+        if (len(witness) >= length_floor and witness not in witnesses
+                and not any(witness in text for text in excluded)):
+            witnesses.add(witness)
             if len(witnesses) == WITNESS_MAX:
                 break
     return witnesses
@@ -1572,7 +1604,8 @@ def prepare_witnesses(plan):
     diff = git_result(repo, "diff", "-U0", "--no-ext-diff", "--no-textconv", "--no-color", base, head, text=False)
     if diff.returncode:
         raise SetupError(f"git diff: {os.fsdecode(diff.stderr).strip() or diff.returncode}")
-    witnesses = choose_witnesses(diff_lines(diff.stdout.decode("utf-8", errors="replace")), excluded, WITNESS_MIN_LENGTH)
+    witnesses = choose_witnesses(diff_lines(diff.stdout.decode("utf-8", errors="replace")), excluded,
+                                 WITNESS_MIN_LENGTH, max_length=WITNESS_MAX_LENGTH)
     kind = "lines"
     if not witnesses:
         paths = git_result(repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, head, text=False)
@@ -1588,7 +1621,8 @@ def verifier_witnesses(plan, finding):
     lines = (line.strip() for path in paths
              if not Path(path).is_absolute() and ".." not in Path(path).parts and "\0" not in path
              for line in committed_blob(plan["git_common_dir"], plan["head"], path).split("\n"))
-    return plan["witnesses"] | choose_witnesses(lines, plan["witness_exclusions"], WITNESS_MIN_LENGTH)
+    return plan["witnesses"] | choose_witnesses(lines, plan["witness_exclusions"], WITNESS_MIN_LENGTH,
+                                                max_length=WITNESS_MAX_LENGTH)
 
 
 def prepare(args):

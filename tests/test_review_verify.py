@@ -120,6 +120,30 @@ class SpecTests(unittest.TestCase):
                 for path in (releases, releases.parent, home / ".codex"):
                     self.assertNotIn(f'"{path}"=', config)
 
+    def test_codex_reexec_hint_matches_the_install_grant(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            release = root / "install: package/releases/0.179.0-x86_64-unknown-linux-musl"
+            binary = release / "bin/codex"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+            env = {"HOME": str(root), "PATH": "/usr/bin:/bin", "CODEX_BIN": str(binary)}
+            with patch.dict(os.environ, env, clear=True), patch.object(rv.processes, "MAC", False):
+                exe, install = rv.codex_review_install()
+            self.assertEqual((exe, install), (binary, release))
+            helper = release / "bin/rg"
+            sibling = release.with_name(release.name + "-older") / "bin/codex"
+            link = release / "bin/other"
+            link.symlink_to(sibling)
+            for target, grant, expected in ((helper, install, True), (sibling, install, False),
+                                            (link, install, False), (install, install, False),
+                                            (helper, helper, True), (helper, exe, False),
+                                            (exe / "nested", exe, False), (exe, exe, True), ("codex", install, False)):
+                with self.subTest(target=target, grant=grant):
+                    hint = f"command failed\nbwrap: execvp {target}: No such file or directory"
+                    self.assertEqual(rv.codex_reexec_hint(hint, exe, grant), expected)
+
     def test_linux_codex_does_not_grant_an_install_folder_with_account_data(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
@@ -925,6 +949,17 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(run["witness_kind"], "paths")
         self.assertTrue(all(f["status"] == "unconfirmed" and f["read_evidence"]["hits"] == 0 for f in run["finders"]))
 
+    def test_long_lines_with_the_same_prefix_count_as_one_witness(self):
+        prefix = "values = " + "x" * (500 - len("values = "))
+        (self.repo / "generated.txt").write_text(f"{prefix}a\n{prefix}b\n")
+        self.commit_files()
+        self.tool_results([("cut -c1-500 generated.txt", f"{prefix}\n")])
+        result, run = self.evidence_run()
+        self.assertEqual((result.returncode, run["status"]), (1, "partial"))
+        for finder in run["finders"]:
+            evidence = finder["read_evidence"]
+            self.assertEqual((finder["status"], evidence["hits"], evidence["needed"]), ("unconfirmed", 1, 3))
+
     def test_binary_only_change_uses_path_witnesses(self):
         self.git("-C", str(self.repo), "checkout", "-q", "main")
         (self.repo / "payload.bin").write_bytes(b"\0binary payload")
@@ -1042,10 +1077,10 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(group["verification"]["verdict"], "CONFIRMED")
 
     def test_codex_sandbox_reexec_failure_suggests_the_native_binary(self):
-        reason = "bwrap: execvp /example/native/codex: No such file or directory"
-        wrapper = self.base / "bin/wrapper"
+        wrapper = self.base / "bin/codex wrapper"
         wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{ROOT / "tests/fake-codex.py"}" "$@"\n')
         wrapper.chmod(0o755)
+        reason = f"bwrap: execvp {wrapper}: No such file or directory"
         del self.env["REVIEW_VERIFY_CODEX_JOB"]
         self.env.update(CODEX_BIN=str(wrapper), FAKE_CODEX=str(self.state), CODEX_HOME=str(self.base / "codex-home"),
                         ARESX_JOBS_DIR=str(self.base / "jobs"), FAKE_CODEX_REVIEW="1",
@@ -1057,6 +1092,25 @@ class PipelineTests(unittest.TestCase):
         self.assertIn(reason, message)
         self.assertIn("point CODEX_BIN or PATH at the native Codex binary", message)
         self.assertIn(message, (self.base / "run/report.md").read_text())
+
+    def test_claude_and_unrelated_bwrap_failures_keep_the_hint_without_codex_advice(self):
+        executable = self.base / "bin/codex-job"
+        self.env["CODEX_BIN"] = str(executable)
+        git_reason = "bwrap: execvp /usr/bin/git: No such file or directory"
+        self.tool_results(errors=[("git diff", git_reason, 1)])
+        claude_reason = f"bwrap: execvp {executable}: No such file or directory"
+        self.env["FAKE_CLAUDE_TOOL_RESULTS"] = json.dumps([
+            dict(name="Bash", input={"command": "git diff"}, error=claude_reason)])
+        result, run = self.evidence_run()
+        self.assertEqual((result.returncode, run["status"]), (1, "partial"))
+        for finder in run["finders"]:
+            with self.subTest(family=finder["family"]):
+                reason = git_reason if finder["family"] == "codex" else claude_reason
+                self.assertEqual(finder["status"], "unconfirmed")
+                self.assertIn(reason, finder["error"])
+                self.assertIn("no successful tool result contained any of the change", finder["error"])
+                self.assertGreater(finder["read_evidence"]["tool_results"], 0)
+                self.assertNotIn("point CODEX_BIN", finder["error"])
 
     def test_review_agents_use_the_callers_umask(self):
         self.env["FAKE_AGENT_UMASK_PROBE"] = "1"

@@ -61,6 +61,8 @@ def answer(family, agent, prompt):
          "scrub": os.environ.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
          "claude_tmpdir": os.environ.get("CLAUDE_CODE_TMPDIR"), "probe_mode": probe_mode})
     if data["role"] == "finder":
+        if os.environ.get("FAKE_FINDER_ANSWER") is not None:  # every finder turn answers this text
+            return os.environ["FAKE_FINDER_ANSWER"], "ok"
         if "SLOWFINDER" in prompt:
             return "", "slow"
         if family == "codex" and os.environ.get("FAKE_REVIEW_CODEX_EMPTY"):
@@ -149,6 +151,9 @@ def codex(args):
             commands.append({"command": "cat config.py", "output": Path("config.py").read_text(), "exit_code": 0})
         if os.environ.get("FAKE_PROOF_ON_RETRY") and not job["turns"]:
             commands = []
+        if by_turn := os.environ.get("FAKE_REVIEW_CODEX_COMMANDS_BY_TURN"):  # a list per turn, the last repeats
+            by_turn = json.loads(by_turn)
+            commands = by_turn[min(len(job["turns"]), len(by_turn) - 1)]
         job["turns"].append({"outcome": outcome, "report": str(report),
                              "commands": commands,
                              "tokens": {"input": 1000, "cached": 400, "output": 100, "reasoning": 20}})
@@ -231,10 +236,11 @@ def claude(args):
     here = json.dumps(os.getcwd())[1:-1]
     tool_failure = os.environ.get("FAKE_CLAUDE_TOOL_FAILURE", "").replace("@CWD@", here)
     tool_results = os.environ.get("FAKE_CLAUDE_TOOL_RESULTS")
+    by_turn = json.loads(os.environ.get("FAKE_CLAUDE_TOOL_RESULTS_BY_TURN", "null"))
     denials = os.environ.get("FAKE_CLAUDE_DENIALS", "").replace("@CWD@", here)
     role = os.environ.get("FAKE_CLAUDE_FAILURE_ROLE")
     if role and role != ("finder" if Path.cwd().name == "finders" else "verifier"):
-        tool_failure = tool_results = denials = None
+        tool_failure = tool_results = denials = by_turn = None
     if denials:
         result["permission_denials"] = [*result.get("permission_denials", []), *json.loads(denials)]
     if tool_failure:
@@ -250,6 +256,9 @@ def claude(args):
             uses.append({"name": "Read", "input": {"file_path": "config.py"}, "output": Path("config.py").read_text()})
         if os.environ.get("FAKE_PROOF_ON_RETRY") and "Your answer could not be used:" not in prompt:
             uses = []
+        if by_turn:  # FAKE_CLAUDE_TOOL_RESULTS_BY_TURN: a list of tool uses per turn, the last repeats
+            turn = json.loads((STATE / f"agent-{session}.json").read_text())["turns"]
+            uses = by_turn[min(turn, len(by_turn)) - 1]
         for n, use in enumerate(uses if isinstance(uses, list) else [uses]):
             use, use_id = dict(use), "test-read" if n == 0 else f"test-read-{n}"
             error = use.pop("error", None)
