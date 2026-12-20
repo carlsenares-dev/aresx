@@ -300,6 +300,8 @@ class Worker:
 
     def notification(self, event):
         kind = event["type"]
+        if self.stopping and kind == "completed" and event["status"] == "interrupted":
+            return  # The guardian records the unfinished turn as stopped after cleanup.
         if kind == "closed":
             raise JobError(event["error"])
         if kind == "rate_limits":
@@ -383,10 +385,8 @@ class Worker:
     def settle(self):
         """The agent's process has ended: record what it still said. How the run ended is already decided."""
         for event in self.agent.settle():
-            if event["type"] == "closed" or (
-                    self.stopping and event["type"] == "completed" and event["status"] == "interrupted"):
-                continue  # a stop ends its turn as stopped, although it interrupts it first
-            self.notification(event)
+            if event["type"] != "closed":
+                self.notification(event)
 
     async def run(self):
         job = self.view.read()
@@ -409,7 +409,7 @@ class Worker:
         return bool(req["message"]) and job["messages"][req["message"] - 1]["state"] == state
 
     async def serve(self):
-        while not self.stopping:
+        while True:
             # Preserve the agent's ordering while still servicing the mailbox
             # during sustained progress. Streaming deltas never enter this queue.
             self.drain(32)
@@ -475,10 +475,10 @@ async def supervise(path):
                         with private.directory(path) as fd, private.open_at(fd, store.stop_file(path, job).name, "ab"):
                             pass
             if store.stopping(path, view.read()):
+                worker.stopping = True
                 if worker.busy():
                     with suppress(Exception):  # the worker waits while a stop is pending, so the agent is still there
                         await worker.interrupt(timeout=.7)
-                worker.stopping = True
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 break

@@ -475,6 +475,17 @@ class Jobs(unittest.TestCase):
         self.cli("wait", "sample", code=2)
         self.assertEqual(self.status()["turns"][-1]["outcome"], "stopped")
 
+    def test_stop_with_completion_before_interrupt_reply(self):
+        (self.work / "interrupt-before-reply").touch()
+        self.start("--prompt", "hold")
+        self.cli("stop", "sample")
+        job = self.status()
+        self.assertEqual((job["state"], job["turns"][-1]["outcome"]), ("stopped", "stopped"))
+        events = [json.loads(line)["type"] for line in self.cli("logs", "sample", "--json").splitlines()]
+        # The second update follows the completion on the wire and reaches the worker before finalization.
+        self.assertEqual([kind for kind in events if kind in ("rate_limits", "turn_ended")],
+                         ["rate_limits", "rate_limits", "turn_ended"])
+
     def test_symlinked_label_and_metadata(self):
         self.start("--prompt", "hold")
         alias = self.jobs / "alias"
