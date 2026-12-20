@@ -24,6 +24,13 @@ MAC = sys.platform == "darwin"
 ENTRY = str(Path(__file__).resolve().parent)
 LABEL_PREFIX = "local.aresx."
 LIB = ctypes.CDLL("/usr/lib/libproc.dylib" if MAC else None, use_errno=True)
+agent_umask = -1  # inherit the current mask if called outside an entry point
+
+
+def private_umask():
+    """Keep the caller's mask for agent subprocesses while aresx creates private files."""
+    global agent_umask
+    agent_umask = os.umask(0o077)
 
 
 class JobError(Exception):
@@ -719,7 +726,7 @@ def isolated_turn(directory, launcher, command, cwd, env, prompt, stderr, marker
                 if record:
                     record["worker"] = ident
                     write_turn_marker(marker, record)
-                send_packet(control, [command, str(cwd), env, str(prompt), str(output), str(stderr)])
+                send_packet(control, [command, str(cwd), env, str(prompt), str(output), str(stderr), agent_umask])
                 try:
                     yield control, output
                 finally:
@@ -745,10 +752,11 @@ def run_isolated_turn(address, deadline):
         control.connect(address)
         ident = identity()
         send_packet(control, ident)
-        command, cwd, env, prompt, output, stderr = packet(control, deadline)
+        command, cwd, env, prompt, output, stderr, umask = packet(control, deadline)
         try:
             with open(prompt, "rb") as stdin, open(output, "wb") as stdout, open(stderr, "ab") as error_log:
-                proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=error_log)
+                proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=error_log,
+                                        umask=umask)
                 current = info(proc.pid)
                 supervisor = dict(pid=proc.pid, start=current[1] if current else None)
                 status = guard_children(ident, supervisor, lambda: bool(select.select([control], [], [], 0)[0]), grace=0)
@@ -771,7 +779,7 @@ def linux_server(parent, argv, status_fd):
     # PR_SET_PDEATHSIG plus the parent recheck closes the startup/death race.
     if LIB.prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:
         return 1
-    child = subprocess.Popen(argv, close_fds=True)
+    child = subprocess.Popen(argv, close_fds=True, umask=agent_umask)
     try:
         while True:
             try:

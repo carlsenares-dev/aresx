@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,29 @@ def finding(finder, path, start=None, end=None, kind="bug", title="t", claim="c"
 
 
 class SpecTests(unittest.TestCase):
+    def test_linux_codex_profile_reads_the_resolved_installation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            local_bin = home / ".local/bin"
+            local_bin.mkdir(parents=True)
+            releases = home / ".codex/packages/standalone/releases"
+            release = releases / "current-version"
+            binary = release / "bin/codex"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+            (local_bin / "codex").symlink_to(binary)
+            env = {"HOME": str(home), "PATH": str(local_bin), "CODEX_BIN": str(local_bin / "codex")}
+            with patch.dict(os.environ, env, clear=True), patch.object(rv.processes, "MAC", False):
+                args = ("finder", home / "repo", home / "scratch", [])
+                config = rv.codex_permissions(*args)[-1]
+                self.assertIn(f'"{binary}"="read"', config)
+                (release / "codex-package.json").write_text("{}")
+                config = rv.codex_permissions(*args)[-1]
+                self.assertIn(f'"{release}"="read"', config)
+                for path in (releases, releases.parent, home / ".codex"):
+                    self.assertNotIn(f'"{path}"=', config)
+
     def test_codex_job_subprocess_timeout_exceeds_startup_ack(self):
         with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
             from aresx.cli import STARTUP_ACK_TIMEOUT
@@ -727,6 +751,61 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual((agent["status"], agent["error"]), ("failed", reason))
                 self.assertEqual((folder / f"outputs/{agent['name']}-2-claim.stderr.txt").read_text(), reason + "\n")
                 self.assertIn(f"**Check failed:** {reason}", (folder / "report.md").read_text())
+
+    def assert_review_tool_failure(self, family, reason, model):
+        result, run = self.run_tool(
+            "--finder", f"{family}:{model}", "--verifier-family", family, f"--{family}-verifier", model,
+            "--single-turn", "--verify-max", "1", "--extra-findings", str(self.extra("Recalculate the result")))
+        finder, = run["finders"]
+        group, = run["groups"]
+        check = group["verification"]
+        for entry in (finder, check, *run["agents"]):
+            with self.subTest(family=family, entry=entry.get("name", entry.get("verifier"))):
+                self.assertEqual(entry["status"], "failed")
+                self.assertIn(reason, entry["error"])
+                self.assertNotIn("verdict", entry)
+        self.assertEqual(finder["findings"], 0)
+        self.assertEqual((result.returncode, run["status"]), (1, "partial"), result.stderr)
+        self.assertIn("Incomplete review.", result.stdout)
+        report = (self.base / "run/report.md").read_text()
+        self.assertIn("Incomplete review.", report)
+        self.assertIn("**failed:", report)
+        self.assertIn("**Check failed:**", report)
+        self.assertIn(reason, report)
+
+    def test_codex_sandbox_launch_errors_fail_the_review(self):
+        reason = "bwrap: execvp /example/bin/codex: No such file or directory"
+        del self.env["REVIEW_VERIFY_CODEX_JOB"]
+        self.env.update(CODEX_BIN=str(ROOT / "tests/fake-codex.py"), FAKE_CODEX=str(self.state),
+                        CODEX_HOME=str(self.base / "codex-home"), ARESX_JOBS_DIR=str(self.base / "jobs"),
+                        FAKE_CODEX_REVIEW="1", FAKE_CODEX_COMMAND=json.dumps(
+                            dict(command="git log -1", status="failed", exitCode=1, aggregatedOutput=reason)))
+        self.assert_review_tool_failure("codex", reason, "luna")
+
+    def test_claude_read_errors_fail_the_review(self):
+        reason = "EACCES: permission denied, open 'calc.py'"
+        self.env["FAKE_CLAUDE_TOOL_FAILURE"] = json.dumps(
+            dict(name="Read", input={"file_path": "calc.py"}, error=reason))
+        self.assert_review_tool_failure("claude", reason, "sonnet")
+
+    def test_claude_sandbox_launch_errors_fail_the_review(self):
+        reason = "bwrap: execvp /bin/bash: No such file or directory"
+        self.env["FAKE_CLAUDE_TOOL_FAILURE"] = json.dumps(
+            dict(name="Bash", input={"command": "git diff HEAD^"}, error=reason))
+        self.assert_review_tool_failure("claude", reason, "sonnet")
+
+    def test_review_agents_use_the_callers_umask(self):
+        self.env["FAKE_AGENT_UMASK_PROBE"] = "1"
+        result = subprocess.run(
+            self.command("--finder", "codex:fake", "--finder", "claude:sonnet", "--verify-max", "0"),
+            env=self.env, umask=0o027, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prompts = self.prompts()
+        self.assertEqual({p["family"] for p in prompts}, {"codex", "claude"})
+        for prompt in prompts:
+            with self.subTest(family=prompt["family"], turn=prompt["turn"]):
+                self.assertEqual(prompt["probe_mode"], 0o640)
+        self.assertEqual(stat.S_IMODE((self.base / "run/report.json").stat().st_mode), 0o600)
 
     def test_claude_denials_keep_findings_and_verdicts(self):
         # The finder retries, so its two stderr-only denials add up. The verifier

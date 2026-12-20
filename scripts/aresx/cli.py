@@ -163,6 +163,7 @@ def begin(path, job, deadline=None):
     try:
         processes.clean_services(path)
         env = AGENTS[job["agent"]].environment()
+        env["ARESX_AGENT_UMASK"] = str(processes.agent_umask)
         with processes.prepare_launch(path, store.run_key(job), env, deadline) as (guardian, owner, commit):
             job.update(owner=owner, guardian=guardian)
             store.save(path, job)
@@ -628,6 +629,9 @@ def internal(argv):
             processes.guard(Path(argv[1]), argv[2], int(argv[3]), float(argv[4]))
             return 0
         if argv[:1] == ["_supervise"]:
+            # The launchd bootstrap does not inherit the terminal's mask. The launcher passes it through the
+            # same private channel as the agent environment. Remove it before starting the agent.
+            processes.agent_umask = int(os.environ.pop("ARESX_AGENT_UMASK", str(processes.agent_umask)))
             if processes.supervisor_gate(int(argv[2])):
                 asyncio.run(worker.supervise(Path(argv[1])))
             return 0

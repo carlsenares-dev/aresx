@@ -31,7 +31,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from aresx import claude as claude_side, processes, reviews, store
+from aresx import claude as claude_side, codex as codex_side, processes, reviews, store
 
 KINDS = ("bug", "security", "performance", "design", "tests", "docs", "maintainability", "other")
 KIND_ALIASES = {"correctness": "bug", "logic": "bug", "error-handling": "bug", "race": "bug", "perf": "performance",
@@ -53,7 +53,7 @@ DEFAULT_OPEN_FINDER = DEFAULT_FINDERS[0]
 # Leave 60 seconds beyond aresx.cli.STARTUP_ACK_TIMEOUT for CLI setup and exit.
 CODEX_JOB_START_TIMEOUT = 480
 # The Codex permission profile review agents run under, defined by -c overrides on each job.
-CODEX_PROFILE = "aresx-review"
+CODEX_PROFILE = codex_side.REVIEW_PROFILE
 # A Codex job ends itself this long after a turn's --timeout, in case this runner died and cannot stop it.
 CODEX_TIME_LIMIT_MARGIN = 300
 BUILDER_WORD = re.compile(r"[a-z0-9][a-z0-9._-]{0,59}")
@@ -73,6 +73,16 @@ CLAUDE_TOOL_CONFIG_ERROR = re.compile(
     re.IGNORECASE,
 )
 CLAUDE_TOOL_DENIAL = re.compile(r"\btool call (?:was )?denied\b", re.IGNORECASE)
+COMMAND_LAUNCH_ERROR = re.compile(
+    r"^(?:bwrap|sandbox-exec|socat):|^(?:Error: )?Exit code (?:126|127)\b|\bcommand not found\s*$|"
+    r"\b(?:failed|unable) to (?:spawn|launch|execute)\b|\bspawn\b.*\b(?:ENOENT|EACCES|EPERM)\b|"
+    r"\bsandbox (?:is unavailable|denied execution|is required but failed to initialize)\b",
+    re.IGNORECASE,
+)
+READ_COMMAND = re.compile(r"""(?:^|[\s'"/])(?:git\s+(?:diff|log|show|blame|grep|ls-files|status)|"""
+                          r"cat|grep|rg|sed|head|tail)(?=\s|$)")
+READ_ERROR = re.compile(r"\bfatal:|permission denied|operation not permitted|no such file or directory",
+                        re.IGNORECASE)
 
 
 class SetupError(Exception):
@@ -627,6 +637,17 @@ def codex_permissions(role, worktree, temp, git_dirs):
     worktree = Path(worktree).resolve()
     entries = {":minimal": "read", **dict.fromkeys(tool_folders(), "read"),
                **{str(Path(p).resolve()): "read" for p in git_dirs}}
+    if not processes.MAC:
+        # Bubblewrap re-executes Codex by its real path. Standalone packages keep helper binaries and rg
+        # relative to that path, so include the individual package, including its bin, resources and PATH.
+        with suppress(processes.JobError):
+            exe = Path(codex_side.binary()).resolve()
+            package = exe.parent.parent
+            if (exe.parent.name == "bin" and (package / "codex-package.json").is_file()
+                    and not Path.home().resolve().is_relative_to(package)):
+                entries[str(package)] = "read"
+            else:
+                entries[str(exe)] = "read"
     entries[str(worktree)] = "write" if role == "verifier" else "read"
     entries[str(worktree / ".git")] = "read"
     entries[str(Path(temp).resolve())] = "write"
@@ -790,7 +811,7 @@ class CodexAgent:
         self.runner.check_cancel()
         try:
             result = subprocess.run([*self.runner.codex_job, *args], capture_output=True, text=True, timeout=timeout,
-                                    env=self.environment())
+                                    env=self.environment(), umask=processes.agent_umask)
         except subprocess.TimeoutExpired:
             raise AgentError(f"codex-job {args[0]} did not answer within {timeout}s")
         except OSError as error:
@@ -840,7 +861,33 @@ class CodexAgent:
             raise AgentError(f"turn {data.get('state')}: {data.get('error') or 'no error message'}")
         text = Path(data["report"]).read_text() if data.get("report") else ""
         self.runner.write(f"outputs/{name}-{tag}.txt", text)
+        self.check_tools()
         return text
+
+    def check_tools(self):
+        result = self.call(["logs", self.label, "--json"], 60)
+        if result.returncode:
+            raise AgentError(f"codex-job logs: {clipped(result.stderr or result.stdout, 500)}")
+        for line in result.stdout.split("\n"):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError("expected an object")
+            except ValueError as error:
+                raise AgentError(f"codex-job logs: {error}") from None
+            if event.get("turn") != self.record["turns"]:
+                continue
+            if event.get("type") == "command":
+                error = command_failure(event.get("command", ""), event.get("output") or "",
+                                        event.get("exit_code"), event.get("status"))
+            elif event.get("type") == "error":
+                error = command_failure("", event.get("error") or "")
+            else:
+                continue
+            if error:
+                raise AgentError(error)
 
     def exists(self):
         """Whether codex-job has a job by this label: an unconfirmed start may never have created it."""
@@ -888,6 +935,62 @@ class CodexAgent:
             pass  # usage is reported as unknown
 
 
+def command_failure(command, output, code=None, status=None):
+    """Command infrastructure or read failures. Ordinary nonzero test and search results are review evidence."""
+    for line in output.splitlines():
+        if COMMAND_LAUNCH_ERROR.search(line.strip()) or (READ_COMMAND.search(command) and READ_ERROR.search(line)):
+            return f"Command failed: {clipped(line, 500)}"
+    if code in (126, 127) or status == "declined" or (status == "failed" and code is None):
+        detail = clipped(output, 500) if output.strip() else clipped(command, 500)
+        return f"Command could not run: {detail}"
+    return None
+
+
+def claude_read_in_worktree(use, worktree):
+    tool = use.get("name")
+    if tool not in ("Read", "Grep", "Glob"):
+        return False
+    inputs = use.get("input") or {}
+    path = inputs.get("file_path") if tool == "Read" else inputs.get("path")
+    return (worktree / (path or ".")).resolve().is_relative_to(worktree.resolve())
+
+
+def claude_turn_result(out, worktree):
+    """Read the final result and check tool diagnostics from the same headless turn."""
+    uses, result, failure = {}, None, None
+    for line in out.split("\n"):
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if not isinstance(event, dict):
+            raise ValueError("expected an event object")
+        kind = event.get("type")
+        if kind == "result":
+            result = event
+        elif kind == "assistant":
+            for block in (event.get("message") or {}).get("content") or []:
+                if block.get("type") == "tool_use":
+                    uses[block["id"]] = block
+        elif kind == "user":
+            content = (event.get("message") or {}).get("content")
+            for block in content if isinstance(content, list) else []:
+                if block.get("type") != "tool_result":
+                    continue
+                use = uses.pop(block.get("tool_use_id"), {})
+                if failure or not block.get("is_error"):
+                    continue
+                output = block.get("content") or ""
+                if isinstance(output, list):
+                    output = "\n".join(part.get("text", "") for part in output if part.get("type") == "text")
+                if use.get("name") == "Bash":
+                    failure = command_failure(use["input"].get("command", ""), output)
+                elif claude_read_in_worktree(use, worktree):
+                    failure = f"{use['name']} failed: {clipped(output, 500) or 'no error message'}"
+    if result is None:
+        raise ValueError("Claude did not emit a result")
+    return result, failure
+
+
 class ClaudeAgent:
     """One headless Claude Code session. The first ask creates it, later asks resume it."""
 
@@ -908,7 +1011,7 @@ class ClaudeAgent:
         # Subprocess scrubbing forces default mode. Explicit allowances work in that mode, and with no one to answer
         # prompts (--permission-prompts none) anything else is refused.
         cmd = [self.runner.claude_api if api else self.runner.claude, "-p", "--bare" if api else "--safe-mode",
-               "--setting-sources", "", "--model", self.record["model"], "--output-format", "json",
+               "--setting-sources", "", "--model", self.record["model"], "--output-format", "stream-json", "--verbose",
                "--permission-mode", "default", "--permission-prompts", "none",
                "--name", f"review-verify {self.runner.folder.name}/{self.record['name']}"]
         if self.record["effort"]:
@@ -994,12 +1097,11 @@ class ClaudeAgent:
         err = stderr.read_text(encoding="utf-8", errors="replace")
         config_error = next((clipped(line, 500) for line in err.splitlines()
                              if CLAUDE_TOOL_CONFIG_ERROR.search(line)), None)
+        config_error = config_error or command_failure("", err)
         if out is None:
             raise AgentError(config_error or f"timed out after {timeout}s")
         try:
-            data = json.loads(out)
-            if not isinstance(data, dict):
-                raise ValueError("expected an object")
+            data, tool_error = claude_turn_result(out, self.worktree)
         except ValueError:
             raise AgentError(config_error or f"exit {result['exit']}: {(err or out).strip()[-500:]}")
         usage = data.get("usage") or {}
@@ -1023,8 +1125,17 @@ class ClaudeAgent:
             bool(CLAUDE_TOOL_DENIAL.search(line)) for line in err.splitlines())
         if config_error:
             raise AgentError(config_error)
+        if tool_error:
+            raise AgentError(tool_error)
+        for denial in denials:
+            tool, inputs = denial.get("tool_name"), denial.get("tool_input") or {}
+            if (claude_read_in_worktree({"name": tool, "input": inputs}, self.worktree)
+                    or (tool == "Bash" and READ_COMMAND.search(inputs.get("command", "")))):
+                raise AgentError(f"{tool} tool call denied: {clipped(json.dumps(inputs, ensure_ascii=False), 500)}")
         if data.get("is_error") or data.get("subtype") != "success":
             raise AgentError(f"{data.get('subtype') or 'error'}: {text.strip()[-500:]}")
+        if result["exit"]:
+            raise AgentError(f"exit {result['exit']}: {clipped(err or text, 500)}")
         return text
 
     def stop(self):
@@ -1186,7 +1297,7 @@ def run_parallel(runner, tasks, parallel):
 def codex_weekly(runner):
     try:
         result = subprocess.run([*runner.codex_job, "usage", "--json"], capture_output=True, text=True, timeout=90,
-                                env=agent_environment())
+                                env=agent_environment(), umask=processes.agent_umask)
         weekly = (json.loads(result.stdout).get("limits") or {}).get("weekly") or {}
         return weekly.get("used_percent")
     except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
@@ -1554,7 +1665,8 @@ def build_report(run):
     raised = sum(len(g["members"]) for g in groups)
     lines = [f"# Checked review: {run['repo_name']} {run['what']}", "",
              f"**Reviewed commit:** `{run['head']}`. Every verdict here holds for this commit only.", "",
-             f"**Result:** {verdict_summary(checked)}, {len(unchecked)} not checked, {len(failed)} checks failed. "
+             "**Result:** " + ("Incomplete review. " if run["status"] == "partial" else "") +
+             f"{verdict_summary(checked)}, {len(unchecked)} not checked, {len(failed)} checks failed. "
              f"Run status: {run['status']}.", ""]
     lines.append(f"- Change: what `{run['head'][:12]}` adds since `{run['base'][:12]}` "
                  f"({plural(run['change']['commits'], 'commit')}, {run['change']['shortstat']}) in {run['repo']}")
@@ -1835,12 +1947,13 @@ def main(argv=None):
     runner.publish(state=status, phase="done", ended=store.stamp(), report=str(report_md))
     checked = [g for g in groups if (g.get("verification") or {}).get("status") == "ok"]
     print(f"Report: {report_md} (JSON: {report_json})")
-    print(f"{verdict_summary(checked)}. Run status: {status}. Cost: {cost_line(run)}")
+    prefix = "Incomplete review. " if status == "partial" else ""
+    print(f"{prefix}{verdict_summary(checked)}. Run status: {status}. Cost: {cost_line(run)}")
     return {"complete": 0, "partial": 1, "crashed": 1}.get(status, 130)
 
 
 if __name__ == "__main__":
-    os.umask(0o077)
+    processes.private_umask()
     if sys.argv[1:2] == ["--internal-claude-turn"]:
         processes.run_isolated_turn(sys.argv[2], float(sys.argv[3]))
         sys.exit(0)

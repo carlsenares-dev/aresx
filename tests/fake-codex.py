@@ -61,7 +61,10 @@ def fork_sleepers():
 
 def complete(text, outcome):
     global turn
-    for item in (dict(type="commandExecution", command="echo fixture", exitCode=0),
+    command = dict(type="commandExecution", command="echo fixture", exitCode=0)
+    if "FAKE_CODEX_COMMAND" in os.environ:
+        command.update(json.loads(os.environ["FAKE_CODEX_COMMAND"]))
+    for item in (command,
                  dict(type="fileChange", changes=[dict(path="sample.txt")]),
                  dict(type="agentMessage", phase="final_answer", text=text)):
         notify("item/completed", threadId=thread, turnId=turn, item=item)
@@ -170,6 +173,9 @@ for line in sys.stdin:
             fork_sleepers()
         if text.startswith("finish") or text == "fail":
             end = text
+        if "FAKE_CODEX_REVIEW" in os.environ:
+            end = ('{"findings": []}' if Path.cwd().name == "finders"
+                   else '{"verdict": "UNSURE", "summary": "It could go either way."}')
     elif method == "turn/steer":
         assert p["expectedTurnId"] == turn
         result = {"turnId": turn}

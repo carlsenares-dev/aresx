@@ -11,6 +11,7 @@ prompt live in $FAKE_AGENTS_DIR. Answers depend on the prompt:
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import time
@@ -47,13 +48,18 @@ def answer(family, agent, prompt):
         data["role"] = "verifier"
     data["turns"] += 1
     record.write_text(json.dumps(data))
+    probe_mode = None
+    if os.environ.get("FAKE_AGENT_UMASK_PROBE"):
+        probe = Path(f"umask-probe-{agent}-{data['turns']}")
+        subprocess.run(["/bin/sh", "-c", ': > "$1"', "sh", str(probe)], check=True)
+        probe_mode = stat.S_IMODE(probe.stat().st_mode)
     log({"family": family, "agent": agent, "role": data["role"], "turn": data["turns"], "cwd": os.getcwd(),
          "prompt": prompt, "claude_session_env": "CLAUDE_CODE_SESSION_ID" in os.environ,
          "api_key": "ANTHROPIC_API_KEY" in os.environ, "pid": os.getpid(),
          "credentials": sorted(name for name in os.environ.get("FAKE_CREDENTIAL_NAMES", "").split()
                                if name in os.environ),
          "scrub": os.environ.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"),
-         "claude_tmpdir": os.environ.get("CLAUDE_CODE_TMPDIR")})
+         "claude_tmpdir": os.environ.get("CLAUDE_CODE_TMPDIR"), "probe_mode": probe_mode})
     if data["role"] == "finder":
         if "SLOWFINDER" in prompt:
             return "", "slow"
@@ -161,6 +167,8 @@ def codex(args):
     if action == "status":
         print(json.dumps({"label": label, "turns": [{"tokens": t["tokens"]} for t in job["turns"]]}))
         return 0
+    if action == "logs":
+        return 0
     if action == "stop":
         (jobs / f"{label}.stopped").write_text("")
         if os.environ.get("FAKE_STOP_FAIL"):
@@ -199,6 +207,17 @@ def claude(args):
                         "output_tokens": 300}}
     if "FAKE-DENIED-TOOL" in prompt:
         result["permission_denials"] = [{"tool_name": "Edit", "tool_use_id": "test", "tool_input": {}}]
+    tool_failure = os.environ.get("FAKE_CLAUDE_TOOL_FAILURE")
+    if tool_failure:
+        result["result"] = ('{"findings": []}' if Path.cwd().name == "finders"
+                            else '{"verdict": "UNSURE", "summary": "It could go either way."}')
+    if option(args, "--output-format") == "stream-json" and tool_failure:
+        use = json.loads(tool_failure)
+        error = use.pop("error")
+        print(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "test-read", **use}]}}))
+        print(json.dumps({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "test-read", "is_error": True, "content": error}]}}))
     print(json.dumps(result))
     return 0 if outcome == "ok" else 1
 

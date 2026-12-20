@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,27 @@ class ClaudeJobs(unittest.TestCase):
 
     def start(self, *args, label="sample", code=0):
         return self.cli("start", label, "-C", str(self.work), *args, code=code)
+
+    def test_worker_launch_and_reopen_use_the_callers_umask(self):
+        created = self.work / "agent-created"
+        for family, cli in (("codex", CODEX_JOB), ("claude", CLAUDE_JOB)):
+            with self.subTest(family=family):
+                key = family.upper() + "_BIN"
+                wrapper = self.work / family
+                wrapper.write_text('#!/bin/sh\n/bin/sh -c ": > agent-created"\nexec "$AGENT_FIXTURE" "$@"\n')
+                wrapper.chmod(0o755)
+                env = dict(self.env, AGENT_FIXTURE=self.env[key], **{key: str(wrapper)})
+                for mask, args in (
+                    (0o027, ["start", family, "-C", str(self.work), "--prompt", "finish first"]),
+                    (0o002, ["continue", family, "finish second"]),
+                ):
+                    result = subprocess.run(cli + args, env=env, cwd=self.work, umask=mask,
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                    self.cli("wait", family, tool=cli)
+                    self.assertEqual(stat.S_IMODE(created.stat().st_mode), 0o666 & ~mask)
+                    self.assertEqual(stat.S_IMODE((self.jobs / family / "job.json").stat().st_mode), 0o600)
+                    created.unlink()
 
     def status(self, label="sample"):
         return json.loads(self.cli("status", label, "--json"))
