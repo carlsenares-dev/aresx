@@ -429,9 +429,10 @@ What can still go wrong, and when.
   minute without output, failing that turn.
 - A review checks that each agent could read the change. It can't tell how carefully it read. Common lines
   such as imports can count even when the agent saw them in an unchanged file.
-- A small code change beside a large generated file: an agent needs three changed lines in its own tool output. If
-  the code part has only one or two changed lines and the agent reads only that part, skipping a generated file such
-  as a lockfile, it is marked unconfirmed and the review ends incomplete.
+- An agent that reads only a small part of the change: it needs three changed lines in its own tool output, and
+  the lines that count are spread across the changed files. If it reads only one or two changed lines of code beside
+  a large generated file such as a lockfile, or only one file of a change spanning a few hundred files, it is
+  marked unconfirmed and the review ends incomplete.
 - If a change replaces one very long line with another, the start of the new line can fall between the parts
   of the diff that Codex logs. An agent that read the whole diff can still be marked unconfirmed.
 - When there are no usable lines, a review looks for changed paths. A short name can turn up in unrelated
