@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -891,6 +892,30 @@ class PipelineTests(unittest.TestCase):
         self.git("-C", str(self.repo), "add", ".")
         self.git("-C", str(self.repo), "commit", "-qm", "extend change")
 
+    def test_terminal_and_markdown_escape_hints_paths_and_findings(self):
+        controls = "\x1b]52;c;test\x07\x9b31m\x7f"
+        escaped = r"\x1b]52;c;test\x07\x9b31m\x7f"
+        folder = self.base / "run-\x9bname"
+        self.tool_results(errors=[("cat calc.py", "failed " + controls, 1)])
+        claim = "café\n\tmore " + controls
+        self.env["FAKE_FINDER_ANSWER"] = json.dumps({"findings": [finding("f1", "calc.py", 2, claim=claim)]})
+        result, run = self.evidence_run(folder=folder)
+        self.assertEqual((result.returncode, run["status"]), (1, "partial"))
+        for finder in run["finders"]:
+            self.assertEqual(finder["read_evidence"]["hint"], "failed " + escaped)
+        self.assertEqual(run["groups"][0]["members"][0]["claim"], claim)
+        report = (folder / "report.md").read_text()
+        self.assertIn("café\n\tmore " + escaped, report)
+        self.assertIn(r"run-\x9bname", result.stdout)
+        for output in (result.stderr, (folder / "run.log").read_text(), report):
+            self.assertIn("first failure: failed " + escaped, output)
+            self.assertTrue(all(c.isprintable() or c in "\n\t" for c in output))
+
+    def test_setup_errors_escape_terminal_controls(self):
+        result, run = self.evidence_run("--context", "absent\x1b[2J\x9b")
+        self.assertEqual((result.returncode, run), (2, None))
+        self.assertIn(r"absent\x1b[2J\x9b", result.stderr)
+
     def test_proof_of_read_cases(self):
         (self.repo / "docs/DESIGN.md").write_text("Access errors include permission denied.\n")
         self.commit_files()
@@ -1019,6 +1044,53 @@ class PipelineTests(unittest.TestCase):
         result, run = self.evidence_run("--context", "docs/dead")
         self.assertEqual((result.returncode, run), (2, None))
         self.assertIn("docs/dead", result.stderr)
+
+    def test_context_globs_skip_links_and_submodules_once_but_explicit_paths_fail(self):
+        vendor = self.repo / "vendor"
+        vendor.mkdir()
+        (vendor / "notes.md").write_text("Vendor notes\n")
+        (vendor / "folder").symlink_to("../docs")
+        (vendor / "outside").symlink_to(self.brief)
+        (vendor / "link").symlink_to("notes.md")
+        self.git("-C", str(self.repo), "add", "vendor")
+        self.git("-C", str(self.repo), "update-index", "--add", "--cacheinfo", "160000",
+                 rv.git(self.repo, "rev-parse", "HEAD"), "vendor/module")
+        self.git("-C", str(self.repo), "commit", "-qm", "vendor context")
+        result, run = self.evidence_run("--context", "vendor/*", "--context", "vendor/?*")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["path"] for item in run["context"]], ["vendor/notes.md"])
+        for name in ("folder", "outside", "link", "module"):
+            path = "vendor/" + name
+            with self.subTest(path=path):
+                notes = [line for line in result.stderr.splitlines() if path in line]
+                self.assertEqual(len(notes), 1, notes)
+                self.assertIn("submodule" if name == "module" else "symlink", notes[0])
+                with patch("sys.stderr"), self.assertRaisesRegex(rv.SetupError, path):
+                    rv.resolve_context(self.repo, "HEAD", ["vendor/*", path])
+
+    def test_context_glob_does_not_hide_unreadable_blobs(self):
+        original = rv.git_result
+
+        def broken_blob(repo, *args, **kwargs):
+            if args[:2] == ("cat-file", "blob"):
+                return subprocess.CompletedProcess(args, 1, b"", b"cannot read object")
+            return original(repo, *args, **kwargs)
+
+        with patch.object(rv, "git_result", broken_blob):
+            args = rv.arguments(self.command("--context", "docs/*")[2:])
+            with self.assertRaisesRegex(rv.SetupError, "cannot read object"):
+                rv.prepare(args)
+
+    def test_external_context_glob_skips_symlinks(self):
+        link = self.base / "linked.md"
+        link.symlink_to(self.brief)
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            items = rv.resolve_context(self.repo, "HEAD", [str(self.base / "*.md")])
+        self.assertNotIn(str(link), [item["source"] for item in items])
+        self.assertIn(str(self.brief), [item["source"] for item in items])
+        self.assertIn("linked.md", err.getvalue())
+        with self.assertRaisesRegex(rv.SetupError, "linked.md"):
+            rv.resolve_context(self.repo, "HEAD", [str(link)])
 
     def test_undecodable_lines_do_not_raise_the_threshold(self):
         (self.repo / "calc.py").write_bytes(b"valid_source_line = True\n" + b"x" * 550 + b"\xff\n")

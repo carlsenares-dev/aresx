@@ -63,15 +63,17 @@ fresh agent from the other family checks whether the issue is real and how sever
 
 ## Requirements
 
-- macOS only for now. Linux follows once its test run has passed. Windows is unsupported.
+- macOS or Linux (tested on Ubuntu and Fedora). On Linux, Claude Code's sandbox needs `bwrap` (Bubblewrap) and
+  `socat`. Windows: not directly. Inside WSL2, aresx runs as on Linux, but that hasn't been tried yet.
 - Python 3.9 or newer. The scripts use only the standard library.
 - Claude Code 2.1.348 and Codex CLI 0.177.1 are the versions this release was tested with. Put `claude`,
   `codex` and `python3` on PATH and sign in to both. Earlier versions are unverified.
 - Git for reviews, and `gh` to review a GitHub pull request by number.
 
-Jobs and review agents start through launchd. If the calling agent runs commands in a sandbox (Claude Code's
-Bash sandbox, Codex's sandbox), the plugin's commands need to run outside it; the skills say so. Each job
-still runs in the sandbox its own `-s` mode sets.
+On macOS, jobs and review agents start through launchd; on Linux, under a supervisor process that adopts
+everything they start. If the calling agent runs commands in a sandbox (Claude Code's Bash sandbox, Codex's
+sandbox), the plugin's commands need to run outside it; the skills say so. Each job still runs in the sandbox
+its own `-s` mode sets.
 
 ## Jobs
 
@@ -95,9 +97,10 @@ mode, since one would replace the profile, and `-s` together with a profile is r
 
 `stop LABEL` drops queued messages and ends the job's worker, the agent process (Codex's app-server or Claude
 Code) and every process they started, including children that start new sessions: they all share the job's
-launchd resource coalition, which `stop` sweeps. A job that starts another job (an agent running `codex-job`
-or `claude-job` itself) creates a separate job with its own label and coalition, which stopping the outer job
-leaves running. Stop each of those by its own label; `list --all` shows them.
+launchd resource coalition on macOS, or its supervisor on Linux, and `stop` sweeps them. A job that starts
+another job (an agent running `codex-job` or `claude-job` itself) creates a separate job with its own label and
+coalition, which stopping the outer job leaves running. Stop each of those by its own label; `list --all`
+shows them.
 
 ### Claude jobs
 
@@ -426,6 +429,9 @@ What can still go wrong, and when.
   minute without output, failing that turn.
 - A review checks that each agent could read the change. It can't tell how carefully it read. Common lines
   such as imports can count even when the agent saw them in an unchanged file.
+- A small code change beside a large generated file: an agent needs three changed lines in its own tool output. If
+  the code part has only one or two changed lines and the agent reads only that part, skipping a generated file such
+  as a lockfile, it is marked unconfirmed and the review ends incomplete.
 - If a change replaces one very long line with another, the start of the new line can fall between the parts
   of the diff that Codex logs. An agent that read the whole diff can still be marked unconfirmed.
 - When there are no usable lines, a review looks for changed paths. A short name can turn up in unrelated

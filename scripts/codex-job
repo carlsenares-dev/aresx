@@ -3,7 +3,7 @@
 import sys
 
 if sys.platform not in ("darwin", "linux"):
-    sys.exit("codex-job supports macOS. Linux is unverified. Windows is unsupported.")
+    sys.exit("codex-job supports macOS and Linux. On Windows, run it inside WSL2.")
 
 from aresx import processes
 from aresx.cli import main

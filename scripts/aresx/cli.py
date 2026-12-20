@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 
-from . import claude, codex, overview, private, processes, protocol, queries, store, worker
+from . import claude, codex, overview, private, processes, protocol, queries, store, terminal, worker
 from .processes import JobError
 
 AGENTS = {"codex": codex, "claude": claude}
@@ -36,7 +36,7 @@ STOPPABLE = ("starting", "running")
 def arguments(argv, kind="codex"):
     agent = AGENTS[kind]
     p = argparse.ArgumentParser(prog=f"{kind}-job", description=f"Control {agent.NAME} jobs on macOS and Linux. "
-                                "Windows is unsupported. One job store holds Codex and Claude jobs.")
+                                "On Windows, run it inside WSL2. One job store holds Codex and Claude jobs.")
     sub = p.add_subparsers(dest="action", required=True)
 
     def command(name, help, label=True):
@@ -326,7 +326,7 @@ def acknowledge(path, job_id, number, wait, timeout):
             raise JobError(req["result"])
         if req["state"] == "accepted":
             if not wait:
-                print(f"{path.name}: {req['result']}", flush=True)
+                terminal.print_line(f"{path.name}: {req['result']}", flush=True)
                 return 0
             return wait_for(path, None, False, req.get("run"), job_id)
         if time.monotonic() >= end:
@@ -401,8 +401,9 @@ def stop_job(path, run=None):
     return 0
 
 
-def emit(data):
-    print(json.dumps(data, ensure_ascii=False), flush=True)
+def emit(data, *, indent=None):
+    # JSON's default ASCII encoding escapes C1 controls too, preserving the original values.
+    print(json.dumps(data, indent=indent), flush=True)
 
 
 def same_job(job, job_id):
@@ -442,31 +443,26 @@ def wait_for(path, timeout, as_json, run=None, job_id=None):
             if as_json:
                 emit(dict(label=path.name, state=state, exit_code=code, report=report, error=error))
             else:
-                print(f"{path.name}: {'timed out' if pending else state}. Report: {report or '(none)'}")
+                terminal.print_line(f"{path.name}: {'timed out' if pending else state}. Report: {report or '(none)'}")
                 if error:
-                    print(error, file=sys.stderr)
+                    print(terminal.escape(error, multiline=True), file=sys.stderr)
             return code
         time.sleep(.12 if remaining is None else min(.12, remaining))
 
 
 def print_event(row, as_json):
     if as_json:
-        # Escape even C1 controls while preserving every field for readers of JSON logs.
-        print(json.dumps(row), flush=True)
+        emit(row)
         return
-
-    def plain(value):
-        return "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(value))
-
     fields = []
     for key, value in row.items():
         if key in ("time", "type") or value is None:
             continue
-        text = plain(value)
+        text = terminal.escape(value)
         if key == "output" and len(text) > 240:
             text = text[:240] + " [truncated]"
-        fields.append(f"{plain(key)}={text}")
-    print(plain(row["time"]), plain(row["type"]), *fields, flush=True)
+        fields.append(f"{terminal.escape(key)}={text}")
+    print(terminal.escape(row["time"]), terminal.escape(row["type"]), *fields, flush=True)
 
 
 def logs(path, args):
@@ -613,19 +609,19 @@ def dispatch(args, kind="codex"):
             logs(path, args)
         elif action == "status":
             job = store.snapshot(path)
-            print(json.dumps(job, ensure_ascii=False, indent=None if args.json else 2))
+            emit(job, indent=None if args.json else 2)
         elif action == "report":
             turns = store.snapshot(path)["turns"]
             ended = [t for t in turns if t["report"] and (args.turn is None or t["number"] == args.turn)]
             if not ended:
                 raise JobError("No report for that turn")
             turn = ended[-1]
-            with private.open_file(store.report_file(path, turn), "r", encoding="utf-8") as stream:
+            with private.open_file(store.report_file(path, turn), "r", encoding="utf-8", newline="") as stream:
                 text = stream.read()
             if args.json:
                 emit(dict(label=path.name, turn=turn["number"], report=turn["report"], text=text))
             else:
-                sys.stdout.write(text)
+                sys.stdout.write(terminal.escape(text, multiline=True))
     return 0
 
 
@@ -658,7 +654,7 @@ def main(kind="codex"):
     try:
         return dispatch(arguments(sys.argv[1:], kind), kind)
     except (JobError, ValueError, OSError, subprocess.SubprocessError) as error:
-        print(f"{kind}-job: {error}", file=sys.stderr)
+        print(terminal.escape(f"{kind}-job: {error}", multiline=True), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

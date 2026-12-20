@@ -32,7 +32,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from aresx import claude as claude_side, codex as codex_side, processes, reviews, store
+from aresx import claude as claude_side, codex as codex_side, processes, reviews, store, terminal
 
 KINDS = ("bug", "security", "performance", "design", "tests", "docs", "maintainability", "other")
 KIND_ALIASES = {"correctness": "bug", "logic": "bug", "error-handling": "bug", "race": "bug", "perf": "performance",
@@ -754,6 +754,7 @@ class Runner:
         self.progress_told = False  # whether the record's failure was said
 
     def log(self, message):
+        message = terminal.escape(message)
         line = f"{dt.datetime.now().strftime('%H:%M:%S')} {message}"
         with suppress(OSError):  # the terminal may be gone (SIGHUP); the log file still gets the line
             print(line, file=sys.stderr, flush=True)
@@ -768,7 +769,7 @@ class Runner:
         except Exception as error:  # the record is a display extra: the review goes on without it
             self.progress, self.progress_told = None, True
             with suppress(Exception):
-                print(f"review-verify: job displays won't show this review: {error!r}", file=sys.stderr)
+                terminal.print_line(f"review-verify: job displays won't show this review: {error!r}", file=sys.stderr)
 
     def publish(self, **changes):
         """Update the review's record for job displays; the first failure to write it is said once. No failure
@@ -779,7 +780,8 @@ class Runner:
             self.progress.update(**changes)
             if self.progress.error and not self.progress_told:
                 self.progress_told = True
-                print(f"review-verify: job displays won't show this review: {self.progress.error}", file=sys.stderr)
+                terminal.print_line(f"review-verify: job displays won't show this review: {self.progress.error}",
+                                    file=sys.stderr)
         except Exception:
             self.progress_told = True
 
@@ -791,7 +793,7 @@ class Runner:
 
     def save(self, name, data):
         """An agent's result on disk as soon as it ends, so a later crash or timeout loses nothing."""
-        self.write(f"agents/{name}.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        self.write(f"agents/{name}.json", json.dumps(data, indent=2) + "\n")
 
     @staticmethod
     def turn_markers():
@@ -896,7 +898,7 @@ class ToolResults:
             quoted = next((n for n, prompt in enumerate(self.prompts, 1) if line in prompt), len(self.prompts) + 1)
             if any(turn < quoted and line in output for turn, output in self.outputs):
                 hits += 1
-        hint = clipped(" ".join(self.hint.splitlines()), 500) if self.hint else None
+        hint = clipped(terminal.escape(self.hint), 500) if self.hint else None
         return {"hits": hits, "needed": min(3, len(eligible)), "tool_results": self.count, "hint": hint}
 
 
@@ -1503,23 +1505,40 @@ def resolve_change(repo, checkout, args):
 
 def resolve_context(repo, head, patterns):
     """Context files: repo paths and globs as of the reviewed commit, or files elsewhere (copied in later)."""
+    if not patterns:
+        return []
     # -z: without it git quotes unusual names (non-ASCII ones, by default), which then match nothing. Read as bytes,
     # because a name may hold anything but NUL, also what text decoding would change (a carriage return, outer spaces).
-    listed = git_result(repo, "ls-tree", "-r", "-z", "--name-only", head, text=False)
+    listed = git_result(repo, "ls-tree", "-r", "-z", head, text=False)
     if listed.returncode:
         raise SetupError(f"git ls-tree: {os.fsdecode(listed.stderr).strip() or listed.returncode}")
-    tracked = [os.fsdecode(p) for p in listed.stdout.split(b"\0") if p]
+    tracked = {}
+    for entry in listed.stdout.split(b"\0"):
+        if entry:
+            metadata, name = entry.split(b"\t", 1)
+            tracked[os.fsdecode(name)] = metadata.split()[0]
     context_collision = any(p == CONTEXT_DIR or p.startswith(CONTEXT_DIR + "/") for p in tracked)
-    items, seen = [], set()
+    items, seen, skipped = [], set(), set()
+
+    def skip(path, pattern, kind):
+        if path == pattern:
+            raise SetupError(f"--context {path!r} is a {kind}, expected a regular file")
+        if path not in skipped:
+            skipped.add(path)
+            terminal.print_line(f"review-verify: --context skipping {kind} {path!r}", file=sys.stderr)
+
     for pattern in patterns:
         expanded = os.path.expanduser(pattern)
         if os.path.isabs(expanded):
             if context_collision:
                 raise SetupError(f"{CONTEXT_DIR} already exists in the reviewed checkout; cannot copy external context")
-            matches = [p for p in sorted(glob.glob(expanded)) if os.path.isfile(p)]
+            matches = [p for p in sorted(glob.glob(expanded)) if os.path.islink(p) or os.path.isfile(p)]
             if not matches:
                 raise SetupError(f"--context {pattern}: no such file")
             for path in matches:
+                if os.path.islink(path):
+                    skip(path, expanded, "symlink")
+                    continue
                 items.append({"path": f"{CONTEXT_DIR}/{len(items) + 1}-{os.path.basename(path)}",
                               "source": path, "copy": None})
             continue
@@ -1529,6 +1548,11 @@ def resolve_context(repo, head, patterns):
             raise SetupError(f"--context {pattern}: matches no file in {head[:12]} "
                              "(use an absolute path for files outside the repository or not committed)")
         for path in matches:
+            # Decide from the reviewed tree, even if the source checkout has a different file here.
+            mode = tracked[path]
+            if mode in (b"120000", b"160000"):
+                skip(path, pattern, "symlink" if mode == b"120000" else "submodule")
+                continue
             if path not in seen:
                 seen.add(path)
                 items.append({"path": path, "source": path, "copy": None})
@@ -2032,7 +2056,7 @@ def build_report(run):
         lines.append(f"| {a['name']} `{a['id']}` | {a['role']} | {describe_agent(a)} | {time_span} | {a['turns']} | "
                      f"{tokens} | {cost} | {status} |")
     lines.append("")
-    return "\n".join(lines)
+    return terminal.escape("\n".join(lines), multiline=True)
 
 
 def public_run(plan, args, runner, groups, status, weekly):
@@ -2115,9 +2139,9 @@ def stop_review(argv):
     try:
         reviews.stop(argv[0])
     except (processes.JobError, OSError) as error:
-        print(f"review-verify: {error}", file=sys.stderr)
+        terminal.print_line(f"review-verify: {error}", file=sys.stderr)
         return 1
-    print(f"{argv[0]}: stopping; it writes its report first")
+    terminal.print_line(f"{argv[0]}: stopping; it writes its report first")
     return 0
 
 
@@ -2129,13 +2153,13 @@ def main(argv=None):
     try:
         plan = prepare(args)
     except (SetupError, OSError) as error:
-        print(f"review-verify: {error}", file=sys.stderr)
+        terminal.print_line(f"review-verify: {error}", file=sys.stderr)
         return 2
     runner = Runner(plan, args)
     with suppress(OSError):
         if pending := processes.clean_turn_services(runner.turn_markers()):  # left by a review that died
-            print("review-verify: cleanup of an earlier review is still pending (codex-job doctor explains it): "
-                  f"{'; '.join(pending)}", file=sys.stderr)
+            terminal.print_line("review-verify: cleanup of an earlier review is still pending "
+                                f"(codex-job doctor explains it): {'; '.join(pending)}", file=sys.stderr)
     finders = plan["finders"]
     families = {f["family"] for f in finders}
     if args.verify_max:
@@ -2143,7 +2167,7 @@ def main(argv=None):
     try:
         preflight(runner, "codex" in families, "claude" in families)
     except SetupError as error:
-        print(f"review-verify: {error}", file=sys.stderr)
+        terminal.print_line(f"review-verify: {error}", file=sys.stderr)
         with suppress(OSError):
             shutil.rmtree(plan["git_common_dir"])
         return 2
@@ -2210,13 +2234,13 @@ def main(argv=None):
     if status == "complete" and failed:
         status = "partial"
     run = public_run(plan, args, runner, groups, status, weekly)
-    report_json = runner.write("report.json", json.dumps(run, indent=2, ensure_ascii=False) + "\n")
+    report_json = runner.write("report.json", json.dumps(run, indent=2) + "\n")
     report_md = runner.write("report.md", build_report(run))
     runner.publish(state=status, phase="done", ended=store.stamp(), report=str(report_md))
     checked = [g for g in groups if (g.get("verification") or {}).get("status") == "ok"]
-    print(f"Report: {report_md} (JSON: {report_json})")
+    terminal.print_line(f"Report: {report_md} (JSON: {report_json})")
     prefix = "Incomplete review. " if status == "partial" else ""
-    print(f"{prefix}{verdict_summary(checked)}. Run status: {status}. Cost: {cost_line(run)}")
+    terminal.print_line(f"{prefix}{verdict_summary(checked)}. Run status: {status}. Cost: {cost_line(run)}")
     return {"complete": 0, "partial": 1, "crashed": 1}.get(status, 130)
 
 
