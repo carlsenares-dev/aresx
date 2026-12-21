@@ -254,11 +254,22 @@ def report_file(path, turn):
     return path / f"report-{turn['number']}.md"
 
 
+def extend_report(path, turn, texts):
+    """Add paragraphs to a turn's report, in one replacement of the file."""
+    file = report_file(path, turn)
+    report = b""
+    if private.exists(file):
+        with private.open_file(file, "rb") as stream:
+            report = stream.read()
+    atomic(file, b"\n".join([report] * bool(report) + [f"{text}\n".encode() for text in texts]))
+
+
 def finish_run(job):
     runs = job.get("runs", [])
     if runs and not runs[-1]["ended"]:
         report = run_report(job, runs[-1])
         runs[-1].update(ended=stamp(), state=job["state"], error=job["error"], report=report)
+        runs[-1].pop("waiting", None)
 
 
 def stop_file(path, job):

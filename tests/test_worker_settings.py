@@ -43,6 +43,9 @@ class Agent:
     def held(self):
         return ()
 
+    def waiting(self):
+        return None
+
     def settle(self):
         return []
 

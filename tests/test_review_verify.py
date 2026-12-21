@@ -355,6 +355,53 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(rv.parse_verdict({"verdict": "CONFIRMED", "summary": "s"}, strict=True)["note"], "")
 
 
+class ClaudeResultTests(unittest.TestCase):
+    """A headless Claude run can print several results: its answer's, and those of turns it takes by itself after it."""
+
+    ANSWER = {"type": "result", "subtype": "success", "is_error": False, "result": '{"verdict": "UNSURE"}',
+              "total_cost_usd": 0.5, "usage": {"input_tokens": 20, "cache_read_input_tokens": 7, "output_tokens": 10}}
+    OWN = {"type": "result", "subtype": "success", "is_error": False, "result": "The command has finished.",
+           "origin": {"kind": "task-notification", "runId": "run"}, "total_cost_usd": 0.75,
+           "usage": {"input_tokens": 1, "output_tokens": 2}}
+    FAILED = dict(OWN, is_error=True, result="API Error: overloaded")
+
+    def read(self, *results):
+        return rv.claude_turn_result("\n".join(map(json.dumps, results)), rv.ToolResults())
+
+    def test_the_answer_is_found_before_and_after_other_text(self):
+        for results in ([self.ANSWER], [self.ANSWER, self.OWN],
+                        [dict(self.ANSWER, result="Waiting for it."), dict(self.OWN, result=self.ANSWER["result"])]):
+            data = self.read(*results)
+            self.assertEqual(rv.extract_json(data["result"], "verdict"), {"verdict": "UNSURE"})
+            self.assertEqual(data["result"], "\n\n".join(r["result"] for r in results))
+        revised = self.read(self.ANSWER, dict(self.OWN, result='{"verdict": "CONFIRMED"}'))
+        self.assertEqual(rv.extract_json(revised["result"], "verdict"), {"verdict": "CONFIRMED"})
+        self.assertEqual(self.read(self.ANSWER, dict(self.OWN, result=""), self.OWN)["result"],
+                         self.ANSWER["result"] + "\n\nThe command has finished.")  # nothing for the empty one
+
+    def test_tokens_and_denials_add_up_and_the_cost_is_the_last(self):
+        first, second = {"tool_name": "Bash", "tool_use_id": "1"}, {"tool_name": "Edit", "tool_use_id": "2"}
+        data = self.read(dict(self.ANSWER, permission_denials=[first]), dict(self.OWN, permission_denials=[second]))
+        self.assertEqual(data["usage"], {"input_tokens": 21, "cache_creation_input_tokens": 0,
+                                         "cache_read_input_tokens": 7, "output_tokens": 12})
+        self.assertEqual((data["permission_denials"], data["total_cost_usd"]), ([first, second], 0.75))
+        # One result without its use makes the sum unknown, not too small.
+        self.assertIsNone(self.read(self.ANSWER, {k: v for k, v in self.OWN.items() if k != "usage"})["usage"])
+
+    def test_a_failure_counts_unless_an_answer_came_before_claudes_own_turn(self):
+        def outcome(*results):
+            data = self.read(*results)
+            return rv.claude_failed(data), data["own_failure"]
+
+        self.assertEqual(outcome(self.ANSWER, self.OWN), (False, None))
+        self.assertEqual(outcome(self.ANSWER, self.FAILED), (False, "API Error: overloaded"))
+        self.assertEqual(outcome(self.ANSWER, self.FAILED, self.OWN), (False, None))
+        failed_answer = dict(self.ANSWER, is_error=True, result="API Error: overloaded")
+        for results in ([failed_answer], [failed_answer, self.FAILED], [dict(self.ANSWER, result=""), self.FAILED],
+                        [self.ANSWER, dict(failed_answer, subtype="error_during_execution")]):
+            self.assertEqual(outcome(*results), (True, None))
+
+
 class GroupingTests(unittest.TestCase):
     def test_duplicates_across_finders_merge(self):
         a = finding("f1", "calc.py", 2, 3, title="Average divides by the wrong count",
@@ -1324,6 +1371,28 @@ class PipelineTests(unittest.TestCase):
         report = (self.base / "run/report.md").read_text()
         self.assertIn("1 finding · 2 tool calls denied", report)
         self.assertEqual(report.count("- 1 tool call denied\n"), 2)
+
+    def test_an_answer_before_a_turn_of_claudes_own_counts(self):
+        for name, own in (("speaks", {"result": "The command has finished."}),
+                          ("fails", {"result": "API Error: overloaded", "is_error": True})):
+            with self.subTest(name):
+                self.env["FAKE_CLAUDE_OWN_TURN"] = json.dumps(own)
+                folder = self.base / name
+                result, run = self.run_tool(
+                    "--finder", "claude:sonnet", "--verifier-family", "claude", "--single-turn", "--verify-max", "1",
+                    "--verify-min", "high", "--out", str(folder))
+                self.assertEqual((result.returncode, run["status"]), (0, "complete"), result.stderr)
+                self.assertEqual((run["finders"][0]["status"], run["finders"][0]["findings"]), ("ok", 1))
+                [check] = [g["verification"] for g in run["groups"]]
+                self.assertEqual((check["status"], check["verdict"]), ("ok", "CONFIRMED"))
+                # The finder is asked twice (its first answer has no JSON), the verifier once; each has two results.
+                self.assertEqual([(a["turns"], a["tokens"], a["cost_usd"]) for a in run["agents"]],
+                                 [(2, {"input": 5022, "cached": 4000, "output": 604}, 1.0),
+                                  (1, {"input": 2511, "cached": 2000, "output": 302}, 0.5)])
+                self.assertEqual((folder / "outputs/f1-1-retry.txt").read_text().split("\n\n")[-1], own["result"])
+                self.assertEqual(result.stderr.count("then failed on a turn of its own: API Error: overloaded")
+                                 + result.stdout.count("then failed on a turn of its own: API Error: overloaded"),
+                                 3 if name == "fails" else 0)
 
     def test_claude_finder_stderr_is_saved_and_permission_warning_fails(self):
         warning = "Permission mode forced to default"

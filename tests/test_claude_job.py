@@ -499,6 +499,215 @@ class ClaudeJobs(unittest.TestCase):
         self.assertEqual([(e["outcome"], e["tokens"]["input"]) for e in log if e["type"] == "own_turn"],
                          [("interrupted", 10)])
 
+    def log(self, kind):
+        return [e for e in map(json.loads, self.cli("logs", "sample", "--json").splitlines()) if e["type"] == kind]
+
+    def leave_running(self, prompt="bg:one", *args):
+        """Start a job whose first turn is over while its background tasks run."""
+        self.start("--prompt", prompt, *args)
+        self.until(lambda: self.status()["turns"] and self.status()["turns"][0]["outcome"])
+
+    def waiting(self):
+        return self.status()["runs"][-1].get("waiting")
+
+    def test_a_run_goes_on_until_claude_has_taken_in_its_background_task(self):
+        self.leave_running()
+        self.until(self.waiting)
+        self.assertEqual(self.waiting(), "Still running in the background: background one")
+        self.assertIn("timed out", self.cli("wait", "sample", "--timeout", "1", code=3))
+        self.assertEqual(self.status()["state"], "running")
+        answer = "done: bg:one (message 1 of this session)"
+        self.assertEqual(self.report().strip(), answer)  # what there is so far
+        self.open("one")
+        result = json.loads(self.cli("wait", "sample", "--json"))
+        self.assertEqual((result["state"], result["unfinished"]), ("completed", []))
+        self.assertEqual(Path(result["report"]).read_text(), f"{answer}\n\none noticed\n")
+        job = self.status()
+        self.assertNotIn("waiting", job["runs"][-1])
+        self.assertNotIn("unfinished", job["runs"][-1])
+        self.assertEqual([(t["outcome"], t["tokens"]["input"]) for t in job["turns"]], [("completed", 10)])
+        self.assertEqual(job["token_total"]["input"], 20)
+        self.assertEqual(self.sessions(), ["--session-id"])
+
+    def test_every_background_task_is_waited_for(self):
+        self.leave_running("bg:one>three bg:two")
+        for number, name in enumerate(("one", "three", "two"), 1):
+            self.assertEqual(self.status()["state"], "running")
+            self.open(name)
+            self.until(lambda: len(self.log("own_turn")) == number)
+        self.cli("wait", "sample")
+        self.assertEqual(self.report().split("\n\n")[1:], ["one noticed", "three noticed", "two noticed\n"])
+
+    def test_tasks_that_end_together_are_both_taken_in(self):
+        self.start("--prompt", "slow bg:one bg:two")
+        self.reached("final")
+        for name in ("one", "two"):
+            self.open(name)
+            self.until((self.work / f"{name}.noticed").exists)
+        self.open("final")
+        self.cli("wait", "sample")
+        self.assertEqual(self.report().split("\n\n")[1:], ["two noticed\n"])
+        self.assertEqual(len(self.log("own_turn")), 1)  # Claude answers both in one
+
+    def test_a_task_that_a_running_turn_takes_in_holds_nothing_up(self):
+        self.start("--prompt", "bg:one hold")
+        self.reached("release")
+        self.open("one")
+        self.until((self.work / "one.noticed").exists)
+        self.open("release")
+        begun = time.monotonic()
+        self.cli("wait", "sample")
+        self.assertLess(time.monotonic() - begun, claude.NOTICE_TIMEOUT / 2)
+        self.assertEqual(self.report().strip(), "done: bg:one hold (message 1 of this session)")
+
+    def test_messages_while_only_background_work_runs_start_a_new_turn(self):
+        for action in (["send", "sample"], ["send", "sample", "--after"], ["redirect", "sample"]):
+            with self.subTest(action):
+                self.leave_running()
+                self.assertIn("No turn is running", self.cli("interrupt", "sample", code=1))
+                self.assertIn("Started turn 2", self.cli(*action, "and this"))
+                self.until(lambda: self.status()["turns"][1]["outcome"])
+                self.assertEqual(self.status()["state"], "running")  # the task still runs
+                self.open("one")
+                self.cli("wait", "sample")
+                job = self.status()
+                self.assertEqual((len(job["runs"]), [t["outcome"] for t in job["turns"]]), (1, ["completed"] * 2))
+                self.assertEqual(self.report(1).strip(), "done: bg:one (message 1 of this session)")
+                self.assertEqual(self.report(2).strip(), "done: and this (message 2 of this session)\n\none noticed")
+            self.tearDown_job()
+
+    def test_controls_during_a_turn_of_claudes_own(self):
+        for case in ("interrupt", "send", "redirect", "stop"):
+            with self.subTest(case):
+                self.leave_running("bg:one+")
+                self.open("one")
+                self.reached("own")
+                self.until(lambda: self.waiting() == "Claude is on a turn of its own")
+                if case == "stop":
+                    self.cli("stop", "sample")
+                    self.assertEqual(self.status()["state"], "stopped")
+                    self.assertTrue(gone(self.calls()[-1]["pid"]))
+                    self.tearDown_job()
+                    continue
+                if case == "interrupt":
+                    self.assertIn("No turn is running", self.cli("interrupt", "sample", code=1))
+                    self.open("own")
+                    self.cli("wait", "sample")
+                    self.assertTrue(self.report().endswith("\n\none noticed\n"))
+                else:
+                    # As when Claude works on a message it holds: a send joins, a redirect waits for the turn to end.
+                    with subprocess.Popen(CLAUDE_JOB + [case, "sample", "and this"], env=self.env,
+                                          stdout=subprocess.PIPE, text=True) as message:
+                        self.until(lambda: self.states() == ["accepted", "held"])
+                        self.open("own")
+                        self.assertIn("Started turn 2", message.communicate(timeout=20)[0])
+                    self.cli("wait", "sample")
+                    self.assertEqual(self.report(1).strip(), "done: bg:one+ (message 1 of this session)")
+                    self.assertEqual(self.report(2).strip(), "one noticed, done: and this")
+            self.tearDown_job()
+
+    def test_an_own_turn_before_a_later_message_is_not_in_its_report(self):
+        self.leave_running("bg:one bg:two")
+        self.open("one")
+        self.until(lambda: self.log("own_turn"))
+        self.cli("send", "sample", "and this")
+        self.open("two")
+        self.cli("wait", "sample")
+        self.assertEqual(self.report(1).strip(), "done: bg:one bg:two (message 1 of this session)")
+        self.assertEqual(self.report(2).strip(), "done: and this (message 2 of this session)\n\ntwo noticed")
+        self.assertEqual([e["text"] for e in self.log("own_turn")], ["one noticed", "two noticed"])
+
+    def test_an_own_turn_that_fails_without_a_word_fails_the_run(self):
+        self.leave_running("bg:one!")
+        self.open("one")
+        self.assertIn("api_error", self.cli("wait", "sample", code=1))
+        job = self.status()
+        self.assertEqual((job["state"], job["error"]), ("failed", "api_error"))
+        self.assertEqual([(t["outcome"], t["error"], t["tokens"]["input"]) for t in job["turns"]],
+                         [("completed", None, 10)])
+        self.assertEqual(self.report().strip(), "done: bg:one! (message 1 of this session)")
+
+    def test_a_failed_turn_stays_the_outcome_whatever_claude_does_by_itself(self):
+        self.leave_running("fail bg:one")
+        self.assertEqual(self.status()["state"], "running")
+        self.open("one")
+        self.assertIn("API Error: overloaded", self.cli("wait", "sample", code=1))
+        self.assertEqual(self.report().strip(), "one noticed")
+
+    def test_claude_exits_while_a_background_task_runs(self):
+        self.leave_running()
+        self.arm("claude-exit")
+        self.assertIn("Claude exited (status 1)", self.cli("wait", "sample", code=1))
+        job = self.status()
+        self.assertEqual((job["state"], job["runs"][-1]["unfinished"]), ("failed", ["background one"]))
+        self.assertNotIn("waiting", job["runs"][-1])
+        self.assertIn("\n- background one\n", self.report())
+
+    def test_stop_and_the_time_limit_end_a_run_that_waits(self):
+        for case, error in (("stop", None), ("limit", "Stopped at its time limit")):
+            with self.subTest(case):
+                self.leave_running("bg:one", *(["--time-limit", "4"] if case == "limit" else []))
+                if case == "stop":
+                    self.until(self.waiting)
+                    self.cli("stop", "sample")
+                self.cli("wait", "sample", code=2)
+                job = self.status()
+                self.assertEqual((job["state"], job["error"]), ("stopped", error))
+                self.assertNotIn("waiting", job["runs"][-1])
+                self.assertTrue(gone(self.calls()[-1]["pid"]))
+            self.tearDown_job()
+
+    def test_the_background_wait_ends_and_names_what_still_ran(self):
+        for limit in ("1", "0"):
+            with self.subTest(limit):
+                self.start("--prompt", "bg:one bg:two", "--background-wait", limit)
+                line = self.cli("wait", "sample")
+                self.assertIn("sample: completed, but background work was still running (it ended with the job): "
+                              "background one; background two. Report: ", line)
+                result = json.loads(self.cli("wait", "sample", "--json"))
+                self.assertEqual((result["state"], result["unfinished"]),
+                                 ("completed", ["background one", "background two"]))
+                job = self.status()
+                self.assertEqual(job["runs"][-1]["unfinished"], result["unfinished"])
+                self.assertTrue(job["runs"][-1]["cleanup_verified"])
+                self.assertEqual([e["tasks"] for e in self.log("background_unfinished")], [result["unfinished"]])
+                self.assertEqual(self.report(), "done: bg:one bg:two (message 1 of this session)\n\n"
+                                 "Still running in the background when this run ended, so not in this report:\n"
+                                 "- background one\n- background two\n")
+                self.assertTrue(gone(self.calls()[-1]["pid"]))
+            self.tearDown_job()
+
+    def test_a_continue_sets_its_own_background_wait(self):
+        self.start("--prompt", "first", "--wait")
+        self.cli("continue", "sample", "bg:one", "--background-wait", "0")
+        self.assertIn("still running", self.cli("wait", "sample"))
+        self.assertEqual([r.get("background_wait") for r in self.status()["runs"]], [600, 0])
+        for value in ("-1", "nan", "inf"):
+            self.assertIn("The background wait must be zero or a positive number of seconds",
+                          self.cli("continue", "sample", "no", f"--background-wait={value}", code=1))
+        self.cli("start", "other", "-C", str(self.work), "--prompt", "no", "--background-wait", "1", code=2,
+                 tool=CODEX_JOB)
+
+    def test_an_interrupt_ends_a_run_whose_background_task_goes_on(self):
+        self.start("--prompt", "bg:one hold")
+        self.reached("release")
+        self.cli("interrupt", "sample")
+        self.assertIn("interrupted, but background work was still running", self.cli("wait", "sample", code=2))
+        self.assertEqual(self.status()["runs"][-1]["unfinished"], ["background one"])
+
+    def test_no_wait_without_background_tasks_or_word_of_them(self):
+        for prompt in ("first", "bg:one"):
+            with self.subTest(prompt):
+                if prompt == "bg:one":
+                    self.arm("claude-no-snapshots")
+                self.start("--prompt", prompt, "--wait")
+                run = self.status()["runs"][-1]
+                self.assertNotIn("unfinished", run)
+                [ended], [idle] = self.log("turn_ended"), self.log("idle")
+                # Claude's exit and the cleanup are in between; one that has a task left takes three seconds to end.
+                self.assertLess(store.epoch(idle["time"]) - store.epoch(ended["time"]), 3 if prompt == "first" else 8)
+            self.tearDown_job()
+
     def test_stop_and_crash_settle_a_held_message(self):
         for case in ("stop", "crash"):
             with self.subTest(case):

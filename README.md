@@ -66,7 +66,7 @@ fresh agent from the other family checks whether the issue is real and how sever
 - macOS or Linux (tested on Ubuntu and Fedora). On Linux, Claude Code's sandbox needs `bwrap` (Bubblewrap) and
   `socat`. Windows: not directly. Inside WSL2, aresx runs as on Linux, but that hasn't been tried yet.
 - Python 3.9 or newer. The scripts use only the standard library.
-- Claude Code 2.1.348 and Codex CLI 0.177.1 are the versions this release was tested with. Put `claude`,
+- Claude Code 2.1.354 and Codex CLI 0.179.0 are the versions this release was tested with. Put `claude`,
   `codex` and `python3` on PATH and sign in to both. Earlier versions are unverified.
 - Git for reviews, and `gh` to review a GitHub pull request by number.
 
@@ -112,6 +112,19 @@ its own right after, also when the turn before it failed; several held messages 
 `status` shows which turn took each message, and `held` for one that no turn has taken yet. `interrupt` and
 `redirect` also cancel held messages; those show as `cancelled`.
 
+A run also covers what Claude leaves running in the background: commands, subagents and watches. After its last turn
+it goes on until each of them has ended and Claude has taken that in, usually in a turn of its own. The text of those
+turns is added to the last turn's report when the run ends; until then that report is provisional. If the last of them
+fails, the run fails. Meanwhile `status` shows what the run waits for (`waiting`), `send`, `send --after` and `redirect`
+start a new turn, and `interrupt` answers that no turn is running.
+
+The run waits for up to `--background-wait SECONDS` (on `start` and `continue`; 600 by default, 0 ends it at once),
+counted from the last time such a task started or ended, a subagent said something or used a tool, or a turn ended.
+After that it ends with the outcome it had, and the tasks end with it. The line `wait` prints, the report and the run's
+`unfinished` (in `wait --json` and `status`) name them. A run that was interrupted doesn't wait, and one that `stop` or
+its `--time-limit` ended says so without naming tasks. Claude Code has to say which tasks run: it does in 2.1.354, and
+by its documentation since 2.1.203. A run of a version that doesn't say so ends after its last turn.
+
 If Claude Code ends before it has saved the conversation (say, a job stopped in its first moments), `continue`
 fails and says so: the first message may already have done work, so it is not sent again. Start a new job then.
 
@@ -154,7 +167,7 @@ provider settings above and `CLAUDE_CONFIG_DIR`, and Codex's session, thread and
 
 ## Jobs display
 
-In Claude Code (2.1.348, a version with mods), the plugin shows its jobs and reviews while you work:
+In Claude Code (2.1.354, a version with mods), the plugin shows its jobs and reviews while you work:
 
 - A row under your own status line: each running job with its family, name, running time and tokens (a review
   shows its stage, `checking 3/6`), then `Codex week: personal 39% · work 86% (5h 62%)`. A job that failed
@@ -423,12 +436,24 @@ What can still go wrong, and when.
   would wait until `stop` or its `--time-limit`, and the output of the message Claude held next could be logged
   under that earlier turn until its own result moves it to a turn of its own. In place of a message's `started`
   line, followed by an interrupt, `status` would show that message as cancelled although its turn took it.
+- Long background commands: a command that Claude left running is cut off once `--background-wait` (10 minutes by
+  default) has passed and nothing else happened, however well it was going: Claude Code shows nothing of it until it
+  ends. The same goes for a subagent whose one command takes that long. The report names it. A run that a `send` started
+  uses the default. A server that Claude started and left running holds the run up for that time, and a watch that
+  keeps reporting holds it up for as long as it does.
+- Turns Claude takes by itself after background work don't count towards `--background-wait`, so one that hangs keeps
+  the job running until `stop` or its `--time-limit`. A message sent during such a turn waits for Claude's next tool
+  result or the end of the turn, and `send` may answer first that its request is still pending.
+- A background task that ends in the moment between Claude's last tool result and its answer: Claude takes it in without
+  saying so, and the run ends up to 10 seconds later than it could.
 - A repeated result: if Claude Code printed the same result twice (never seen), a repeat that names no message
   would count again as one of Claude's own turns (its tokens twice) or, as an error, end the turn running then as
   failed. A late repeat while a later turn runs and another message is held could let the job end Claude after a
   minute without output, failing that turn.
 - A review checks that each agent could read the change. It can't tell how carefully it read. Common lines
   such as imports can count even when the agent saw them in an unchanged file.
+- A Claude review agent that leaves a command running that never ends: Claude waits for it, so the agent runs into
+  `--timeout` and counts as failed, although it had answered. The review is then incomplete (exit 1).
 - An agent that reads only a small part of the change: it needs three changed lines in its own tool output, and
   the lines that count are spread across the changed files. If it reads only one or two changed lines of code beside
   a large generated file such as a lockfile, or only one file of a change spanning a few hundred files, it is

@@ -1082,9 +1082,21 @@ class CodexAgent:
             pass  # usage is reported as unknown
 
 
+CLAUDE_USAGE = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+
+
+def claude_failed(result):
+    return bool(result.get("is_error")) or result.get("subtype") != "success"
+
+
 def claude_turn_result(out, tools):
-    """Read the final result and collect all tool results from this headless turn."""
-    result = None
+    """Read this headless run's result and collect all its tool results.
+
+    Claude waits for a command it left in the background and then takes a turn of its own, with a result of its own
+    (its origin is task-notification). The answer can be in either, so the text is that of all results. Tokens and
+    denials are each result's own and add up; the cost is already the session's so far. When Claude's own turn fails
+    after an answer, the run counts as answered and `own_failure` holds that turn's error."""
+    results = []
     for line in out.split("\n"):
         if not line.strip():
             continue
@@ -1092,7 +1104,7 @@ def claude_turn_result(out, tools):
         if not isinstance(event, dict):
             raise ValueError("expected an event object")
         if event.get("type") == "result":
-            result = event
+            results.append(event)
         elif event.get("type") == "user":
             content = (event.get("message") or {}).get("content")
             for block in content if isinstance(content, list) else []:
@@ -1102,8 +1114,17 @@ def claude_turn_result(out, tools):
                 if isinstance(output, list):
                     output = "\n".join(part.get("text") or "" for part in output if part.get("type") == "text")
                 tools.add(output, block.get("is_error"), "Claude returned an errored tool result")
-    if result is None:
+    if not results:
         raise ValueError("Claude did not emit a result")
+    last = results[-1]
+    usages = [r.get("usage") or {} for r in results]
+    known = all(u.get(k) is not None for u in usages for k in ("input_tokens", "output_tokens"))
+    result = dict(last, own_failure=None, result="\n\n".join(r["result"] for r in results if r.get("result")),
+                  usage={k: sum(int(u.get(k) or 0) for u in usages) for k in CLAUDE_USAGE} if known else None,
+                  permission_denials=[d for r in results for d in r.get("permission_denials") or []])
+    own = (last.get("origin") or {}).get("kind") == "task-notification"
+    if own and claude_failed(last) and any(r.get("result") and not claude_failed(r) for r in results):
+        result.update(is_error=False, subtype="success", own_failure=last.get("result") or "no reason given")
     return result
 
 
@@ -1246,9 +1267,12 @@ class ClaudeAgent:
             self.tools.note(f"{denial.get('tool_name', 'Claude')} tool call denied: {detail}")
         if config_error:
             raise AgentError(config_error, text)
-        if data.get("is_error") or data.get("subtype") != "success":
+        if claude_failed(data):
             raise AgentError(f"{data.get('subtype') or 'error'}: {text.strip()[-500:]}", text)
-        if result["exit"]:
+        if data["own_failure"] and result["exit"] == 1:  # Claude's exit status after a failed last turn
+            self.runner.log(f"{name}: Claude answered, then failed on a turn of its own: "
+                            f"{clipped(data['own_failure'], 200)}")
+        elif result["exit"]:
             raise AgentError(f"exit {result['exit']}: {clipped(err or text, 500)}", text)
         return text
 
