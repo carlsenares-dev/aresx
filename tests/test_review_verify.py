@@ -379,6 +379,18 @@ class ClaudeResultTests(unittest.TestCase):
         self.assertEqual(self.read(self.ANSWER, dict(self.OWN, result=""), self.OWN)["result"],
                          self.ANSWER["result"] + "\n\nThe command has finished.")  # nothing for the empty one
 
+    def test_a_failed_turn_of_claudes_own_leaves_the_answer_alone(self):
+        for text in ('{"verdict": "CONFIRMED"}', "API Error: overloaded"):
+            failed = dict(self.FAILED, result=text)
+            for results in ([self.ANSWER, failed], [self.ANSWER, failed, self.OWN]):
+                with self.subTest(text=text, results=len(results)):
+                    data = self.read(*results)
+                    self.assertEqual(rv.extract_json(data["result"], "verdict"), {"verdict": "UNSURE"})
+                    self.assertNotIn(text, data["result"])
+                    self.assertIn(text, data["printed"])
+        # Without an answer before it, its text says why there is none.
+        self.assertEqual(self.read(self.FAILED)["result"], "API Error: overloaded")
+
     def test_tokens_and_denials_add_up_and_the_cost_is_the_last(self):
         first, second = {"tool_name": "Bash", "tool_use_id": "1"}, {"tool_name": "Edit", "tool_use_id": "2"}
         data = self.read(dict(self.ANSWER, permission_denials=[first]), dict(self.OWN, permission_denials=[second]))
@@ -521,6 +533,8 @@ class PromptTests(unittest.TestCase):
         self.assertIn("Recurrence hunt", recurrence)
         self.assertIn("HISTORY: races in the queue", recurrence)
         self.assertNotIn("not limited", recurrence)
+        for text in (focused, open_prompt, recurrence):
+            self.assertEqual(text.count("Don't leave commands running in the background"), 1)
 
     def test_verifier_prompts_hide_the_finder_side(self):
         plan = plan_fixture()
@@ -540,6 +554,8 @@ class PromptTests(unittest.TestCase):
         for text in (first, single):
             self.assertIn("docs/DESIGN.md", text)
             self.assertIn("on purpose", text)
+        for text in (first, second, single):
+            self.assertEqual(text.count("Don't leave commands running in the background"), 1)
         self.assertIn("spotted_in_first_pass: true if", second)
         self.assertIn("spotted_in_first_pass: null", single)
 

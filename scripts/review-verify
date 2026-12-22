@@ -426,6 +426,11 @@ VERDICT_SCHEMA = """{"verdict": "CONFIRMED", "summary": "...", "evidence": "..."
  "other_issues": [{"location": "path:line", "note": "..."}]}"""
 
 
+# Claude waits for a command it left running, up to the timeout, and may then answer twice: only the last one counts.
+FINISH_FIRST = ("Don't leave commands running in the background: wait for them to finish, and give your complete "
+                "answer at the end.")
+
+
 def change_block(plan):
     return (f"The change: `git diff {plan['base']} {plan['head']}` ({plan['change']['shortstat'] or 'see the diff'}). "
             f"Its commits: `git log --format='%h %s' {plan['base']}..{plan['head']}`.")
@@ -473,6 +478,7 @@ Repository: this directory, a checkout of commit {plan['head']}.
 {context_block(plan, False)}{scope}Review the changed code and whatever it touches or relies on; read any file you need.
 Report real issues of any kind ({', '.join(KINDS)}). Skip pure style preferences.
 Fewer real findings beat many guesses: at most {MAX_FINDINGS_PER_FINDER}, most important first.
+{FINISH_FIRST}
 
 Answer with only a JSON object, no other text:
 {FINDINGS_SCHEMA}
@@ -496,7 +502,7 @@ def verifier_rules():
             "Evidence you produced beats reasoning. Rules: work only "
             "inside this directory, a throwaway copy that is deleted when you finish; no commits, no pushing, no "
             "network access or package installs, nothing outside it. If a tool wants a cache folder, point it "
-            "inside this directory.")
+            f"inside this directory. {FINISH_FIRST}")
 
 
 def verdict_instructions(two_turn):
@@ -529,6 +535,7 @@ Repository: this directory, a checkout of commit {plan['head']} that is yours al
 First pass: examine this area, the code around it and what it relies on, in the context of the change, and note any
 issues you see there. Reply with a short list (file:line and one or two sentences each), or "nothing found". A
 specific question about the area follows in the next message.
+{FINISH_FIRST}
 """
 
 
@@ -1095,7 +1102,8 @@ def claude_turn_result(out, tools):
     Claude waits for a command it left in the background and then takes a turn of its own, with a result of its own
     (its origin is task-notification). The answer can be in either, so the text is that of all results. Tokens and
     denials are each result's own and add up; the cost is already the session's so far. When Claude's own turn fails
-    after an answer, the run counts as answered and `own_failure` holds that turn's error."""
+    after an answer, that turn's text is no part of the answer; `printed` has it too. If it was the last turn, the run
+    still counts as answered and `own_failure` holds its error."""
     results = []
     for line in out.split("\n"):
         if not line.strip():
@@ -1116,15 +1124,24 @@ def claude_turn_result(out, tools):
                 tools.add(output, block.get("is_error"), "Claude returned an errored tool result")
     if not results:
         raise ValueError("Claude did not emit a result")
+    answer, answered, own_failure = [], False, None
+    for one in results:
+        text, failed = one.get("result"), claude_failed(one)
+        own_failure = None
+        if failed and answered and (one.get("origin") or {}).get("kind") == "task-notification":
+            own_failure = text or "no reason given"
+        elif text:
+            answer.append(text)
+            answered = answered or not failed
     last = results[-1]
     usages = [r.get("usage") or {} for r in results]
     known = all(u.get(k) is not None for u in usages for k in ("input_tokens", "output_tokens"))
-    result = dict(last, own_failure=None, result="\n\n".join(r["result"] for r in results if r.get("result")),
+    result = dict(last, own_failure=own_failure, result="\n\n".join(answer),
+                  printed="\n\n".join(r["result"] for r in results if r.get("result")),
                   usage={k: sum(int(u.get(k) or 0) for u in usages) for k in CLAUDE_USAGE} if known else None,
                   permission_denials=[d for r in results for d in r.get("permission_denials") or []])
-    own = (last.get("origin") or {}).get("kind") == "task-notification"
-    if own and claude_failed(last) and any(r.get("result") and not claude_failed(r) for r in results):
-        result.update(is_error=False, subtype="success", own_failure=last.get("result") or "no reason given")
+    if own_failure:
+        result.update(is_error=False, subtype="success")
     return result
 
 
@@ -1255,8 +1272,8 @@ class ClaudeAgent:
         total = float(data.get("total_cost_usd") or 0)
         self.record["cost_usd"] += total - self.session_cost if total >= self.session_cost else total
         self.session_cost = total
-        text = data.get("result") or ""
-        self.runner.write(f"outputs/{name}-{tag}.txt", text)
+        text = data["result"]
+        self.runner.write(f"outputs/{name}-{tag}.txt", data["printed"])
         # Prefer the structured list when present so stderr can't count the same call twice.
         denials = data.get("permission_denials") or []
         self.record["permission_denials"] += len(denials) or sum(

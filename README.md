@@ -459,7 +459,11 @@ What can still go wrong, and when.
 - A review checks that each agent could read the change. It can't tell how carefully it read. Common lines
   such as imports can count even when the agent saw them in an unchanged file.
 - A Claude review agent that leaves a command running that never ends: Claude waits for it, so the agent runs into
-  `--timeout` and counts as failed, although it had answered. The review is then incomplete (exit 1).
+  `--timeout` and counts as failed, although it had answered. The review is then incomplete (exit 1). The prompts ask
+  agents to leave nothing running.
+- A Claude finder that gives two lists of findings, one before and one after a command it left running: only the last
+  list counts, so a finding that only the first one had is not checked and not in the report. The finder's file in the
+  review folder's `outputs` has both.
 - An agent that reads only a small part of the change: it needs three changed lines in its own tool output, and
   the lines that count are spread across the changed files. If it reads only one or two changed lines of code beside
   a large generated file such as a lockfile, or only one file of a change spanning a few hundred files, it is
