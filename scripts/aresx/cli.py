@@ -461,8 +461,9 @@ def wait_for(path, timeout, as_json, run=None, job_id=None):
             else:
                 left = ""
                 if unfinished and not pending:
-                    ended = " (it ended with the job)" if batch.get("cleanup_verified") else ""
-                    left = f", but background work was still running{ended}: {'; '.join(unfinished)}"
+                    ended = " (what ran ended with the job)" if batch.get("cleanup_verified") else ""
+                    left = (f", but background work was still running or not reported on yet{ended}: "
+                            f"{'; '.join(unfinished)}")
                 terminal.print_line(f"{path.name}: {'timed out' if pending else state}{left}. "
                                     f"Report: {report or '(none)'}")
                 if error:

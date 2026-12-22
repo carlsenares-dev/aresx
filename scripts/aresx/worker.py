@@ -23,7 +23,7 @@ message starts). An opened, joined or dropped event then says what became of it;
 start raises Reopen, before dispatched(), when the conversation is open in a state the turn's settings can't change:
 the worker then closes the agent's process and opens the conversation afresh with those settings.
 
-Translated events are dicts with a "type": closed(error, and unfinished: the background tasks that still ran),
+Translated events are dicts with a "type": closed(error, and unfinished: background tasks, as in Waiting.tasks),
 rate_limits(rate_limits), opened(turn, clients) and joined(turn, clients) when the agent starts on held messages, in a
 new turn or in the open one, dropped(clients, state, reason, never_started) for messages it will not answer,
 own_turn(total, tokens, status, text) for work the agent did without a message, and per turn: usage(total, and tokens
@@ -36,7 +36,8 @@ records the dispatch, so a lost acknowledgement or a crash cannot bring back an 
 
 A run ends once no turn runs, no message is held or queued, and the agent does nothing by itself any more. While only
 the last of these keeps it open, the job takes messages as an idle one does: they start a new turn. What the agent said
-in turns of its own after the run's last turn is added to that turn's report when the run ends.
+in turns of its own after the run's last turn is added to that turn's report when the run ends, and the background work
+that it ends without is named there. seal() alone decides both.
 """
 import asyncio
 from contextlib import suppress
@@ -64,7 +65,7 @@ BACKGROUND_WAIT = 600
 class Waiting(NamedTuple):
     """What the agent still does by itself between our turns."""
     reason: str  # in words, for `status`
-    tasks: List[str]  # its background tasks that still run
+    tasks: List[str]  # its background tasks that still run, or that ended and it has not reported on yet
     idle: float  # seconds since one of them started, ended or showed work, or a turn ended; 0 while it works on a turn
 
 
@@ -77,6 +78,13 @@ class Reopen(JobError):
 def settings(job, req):
     """A turn's model, effort and sandbox: those of the latest start or continue, which may override them."""
     return dict(job.get("current") or job["defaults"], **req["options"])
+
+
+def own_text(event):
+    """What the report says about a turn that the agent took by itself, or None."""
+    if event["status"] == "failed":
+        return f"The agent then began a turn by itself, which failed: {' '.join(event['text'].split())[:300]}"
+    return event["text"] if event["status"] == "completed" else None
 
 
 def session_for(job):
@@ -98,7 +106,9 @@ class Worker:
         self.outcome = "completed"
         self.failure = None
         self.own = []  # the agent's own turns since the last of ours
-        self.unfinished = []  # background tasks the run ends without
+        self.unfinished = []  # background tasks the agent had not finished with when the run or the agent ended
+        self.interrupted = False  # an interrupt was accepted, and no message sent since
+        self.reported = False  # the last turn's report has what seal() adds to it
 
     async def open(self, job, req):
         opts = settings(job, req)
@@ -185,14 +195,11 @@ class Worker:
         """Whether a turn runs or the agent still has messages it will start on by itself."""
         return bool(self.active or self.agent.held())
 
-    def waiting(self, run):
-        """Why the run goes on although it is not busy, or None when it can end. An interrupt ends it: whoever sent it
-        is not waiting for more."""
-        waiting = self.agent.waiting()
-        if waiting and self.outcome != "interrupted" and waiting.idle < run.get("background_wait", BACKGROUND_WAIT):
-            return waiting.reason
-        self.unfinished = waiting.tasks if waiting else []
-        return None
+    def goes_on(self, run, waiting):
+        """Whether a run that is not busy goes on for what the agent still does by itself. An interrupt ends it:
+        whoever sent it is not waiting for more, also when the last turn had failed and that stays the outcome."""
+        return bool(waiting and not self.interrupted and self.outcome != "interrupted"
+                    and waiting.idle < run.get("background_wait", BACKGROUND_WAIT))
 
     async def deliver(self, req, delivery, send, opts=None, chosen=None):
         """Give the agent a message. `opts` are a new turn's resolved settings, `chosen` the ones the user set with
@@ -203,6 +210,7 @@ class Worker:
         def dispatched():
             if before:
                 return  # a second attempt at the same delivery
+            self.interrupted = False
             with store.edit(self.path) as job:
                 before.update({k: job.get(k) for k in ("current", "model", "effort", "sandbox")})
                 if opts:
@@ -251,7 +259,7 @@ class Worker:
     def open_turn(self, job, turn_id, messages):
         turn = self.upsert_turn(job, messages[0], turn_id)
         self.active = turn_id
-        self.own.clear()  # not the run's last word any more
+        self.own, self.unfinished = [], []  # not the run's last word any more
         self.place(job, turn, messages, f"Started turn {turn['number']}")
         store.event(self.path, job, "turn_started", turn=turn["number"],
                     **{k: turn[k] for k in ("model", "effort", "sandbox")})
@@ -303,6 +311,8 @@ class Worker:
             raise JobError("No turn is running")
         if action in ("interrupt", "redirect"):
             await self.interrupt()
+        if action == "interrupt":
+            self.interrupted = True
         if action == "send":
             msg = job["messages"][req["message"] - 1]
             try:
@@ -354,10 +364,11 @@ class Worker:
             if not self.active:
                 self.own.append(event)
             with store.edit(self.path) as job:
-                # Part of the job's use, but of no turn: it answers none of our messages.
+                # Part of the job's use, but of no turn's own: it answers none of our messages.
                 job["token_total"] = event["total"]
                 store.event(self.path, job, "own_turn", outcome=event["status"], tokens=event["tokens"],
                             text=event["text"])
+                store.add_own_tokens(self.path, job, event["tokens"])
             return
         if not self.active or event.get("turn") != self.active:
             return
@@ -455,7 +466,8 @@ class Worker:
             # The request of a held message waits for the agent to start on it.
             req = next((r for r in job["requests"] if r["state"] == "queued" and not self.message_is(job, r, "held")), None)
             busy = self.busy()
-            waiting = None if busy else self.waiting(job["runs"][-1])
+            left = None if busy else self.agent.waiting()
+            waiting = left.reason if self.goes_on(job["runs"][-1], left) else None
             if job["runs"][-1].get("waiting") != waiting:
                 with store.edit(self.path) as record:
                     record["runs"][-1]["waiting"] = waiting
@@ -483,6 +495,7 @@ class Worker:
                 with store.edit(self.path) as current:
                     if store.stopping(self.path, current) or any(r["state"] == "queued" for r in current["requests"]):
                         continue
+                    self.unfinished = left.tasks if left else []
                     self.seal(current)
                 return True
             try:
@@ -493,20 +506,25 @@ class Worker:
                 self.notification(event)
 
     def seal(self, job):
-        """Settle how the run ends: its outcome, and what its last turn's report gains from after that turn."""
+        """Settle how the run ends: its outcome, what its last turn's report gains from after that turn, and which
+        background work it ends without. Called again when the job could not be saved: the report gains it once."""
         run = job["runs"][-1]
         turn = store.run_turn(job, run)
-        own = self.own if turn else []
+        own = list(self.own) if turn else []
         if own and own[-1]["status"] == "failed" and self.outcome == "completed":
-            self.outcome, self.failure = "failed", own[-1]["text"]
-        more = [e["text"] for e in own if e["status"] == "completed" and e["text"]]
-        if self.unfinished:
-            run["unfinished"] = self.unfinished
-            store.event(self.path, job, "background_unfinished", tasks=self.unfinished)
-            more.append("Still running in the background when this run ended, so not in this report:\n"
-                        + "\n".join(f"- {name}" for name in self.unfinished))
-        if turn and more:
-            store.extend_report(self.path, turn, more)
+            self.outcome, self.failure = "failed", own.pop()["text"]  # told by the run's error
+        more = [text for text in map(own_text, own) if text]
+        unfinished = [] if store.stopping(self.path, job) else self.unfinished  # a stopped run says that instead
+        if unfinished:
+            run["unfinished"] = unfinished
+            more.append("Not in this report: background work that was still running when the run ended, or that had "
+                        "ended but was not reported on yet:\n" + "\n".join(f"- {name}" for name in unfinished))
+        if not self.reported:
+            if turn and more:
+                store.extend_report(self.path, turn, more)
+            self.reported = True
+            if unfinished:
+                store.event(self.path, job, "background_unfinished", tasks=unfinished)
         run["proposal"] = dict(state=self.outcome, error=self.failure)
         job["state"] = "finishing"
 

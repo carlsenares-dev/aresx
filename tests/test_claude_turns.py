@@ -246,6 +246,7 @@ class Bookkeeping(unittest.TestCase):
             "background_error": ([1, 2], ["completed"] * 2, ["answer A", "answer B"]),
             "steer_into_background_turn": ([1, 2], ["completed"] * 2, ["answer A", "task noticed, answer B"]),
             "redirect_during_background_turn": ([1, None, 2], ["completed"] * 2, ["answer A", "answer D"]),
+            "background_watch": ([1], ["completed"], ["answer A"]),
             "background_done_during_tool": ([1], ["completed"], ["answer A, task noticed"]),
             "background_done_before_interrupt": ([1, 2], ["interrupted", "completed"], ["", "answer D"]),
             "background_stopped": ([1, 2], ["completed"] * 2, ["answer A", "answer B"]),
@@ -264,9 +265,32 @@ class Bookkeeping(unittest.TestCase):
                 self.assertEqual(job["token_total"]["input"], sum(e["usage"]["input_tokens"] for e in results))
                 own = [e["usage"]["input_tokens"] for e in results if "user_message_uuids" not in e and not empty(e)]
                 rows = [json.loads(line) for line in (path.parent / "ledger.jsonl").read_text().splitlines()]
-                self.assertEqual(sum(r["input"] for r in rows), job["token_total"]["input"] - sum(own))
+                # Claude's own turns count in every sum, but in no turn of ours.
+                self.assertEqual([t["tokens"]["input"] for t in job["turns"]],
+                                 [e["usage"]["input_tokens"] for e in results if "user_message_uuids" in e])
+                self.assertEqual(len(rows), len(job["turns"]))
+                self.assertEqual({sum(r["input"] for r in rows), store.summary(job)["tokens"]["input"],
+                                  store.run_tokens(job)["input"]}, {job["token_total"]["input"]})
                 log = [json.loads(line) for line in (path / "events.jsonl").read_text().splitlines()]
                 self.assertEqual(sum(e["type"] == "own_turn" for e in log), len(own))
+
+    def test_an_own_turn_before_the_runs_first_turn_counts_with_the_job(self):
+        own = {"type": "result", "subtype": "success", "is_error": False, "result": "noticed",
+               "origin": {"kind": "task-notification"}, "usage": {"input_tokens": 3, "output_tokens": 1}}
+        path, worker, job = self.run_events("steer_joins")
+        with store.edit(path) as record:
+            record["runs"].append({"started": store.stamp(), "ended": None})
+        before = job["token_total"]["input"]
+        for out in worker.agent.translate(own):
+            worker.notification(out)
+        job = store.read(path)
+        [row] = [json.loads(line) for line in (path.parent / "ledger.jsonl").read_text().splitlines()]
+        self.assertEqual((store.summary(job)["tokens"]["input"], row["input"], job["token_total"]["input"]),
+                         (before + 3,) * 3)
+        path, worker = self.job(["A"])  # no turn at all yet: nothing to count it with but the job's total
+        for out in worker.agent.translate(own):
+            worker.notification(out)
+        self.assertEqual(store.read(path)["token_total"]["input"], 3)
 
     def test_a_repeated_result_adds_no_tokens_and_no_turn(self):
         events = outputs("held_message")
@@ -428,11 +452,29 @@ class Background(unittest.TestCase):
 
     def test_an_ended_task_that_gets_no_turn_is_waited_for_a_moment_only(self):
         [_, _, waits] = self.start(self.NOTICE, self.GONE)
-        self.assertEqual((waits.reason, waits.tasks), ("Claude has yet to take in finished background work", []))
+        self.assertEqual((waits.reason, waits.tasks), ("Claude has yet to take in finished background work", ["tests"]))
         with unittest.mock.patch.object(claude, "NOTICE_TIMEOUT", 0):
             self.assertIsNone(self.start(self.NOTICE, self.GONE)[2])
         for other in ("a foreground command", "an ambient task"):
             self.assertIsNone(self.start(self.GONE, dict(self.NOTICE, task_id=other))[2])
+
+    def test_a_task_stays_named_until_claude_has_reported_on_it(self):
+        init = dict(self.INIT, permissionMode="bypassPermissions")
+        tool = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]}}
+        seen = self.start(self.NOTICE, self.GONE, init, tool, self.own(runId="r1"))
+        self.assertEqual([s and s.tasks for s in seen], [["tests"]] * 5 + [None])
+        # It goes with the turn that took it in at a tool result; the other task's waits for a turn of its own.
+        both = [{"task_id": "t1", "description": "tests"}, {"task_id": "t2", "description": "build"}]
+        late = dict(self.NOTICE, task_id="t2", run_id="r2")
+        gone = dict(self.GONE, tasks=both[1:])
+        seen = self.start(self.NOTICE, gone, init, tool, late, self.GONE, self.own(runId="r1"), tasks=both)
+        self.assertEqual([sorted(s.tasks) for s in seen], [["build", "tests"]] * 7 + [["build"]])
+        # An idle Claude that let the moment pass took it in unseen: only the one that runs is left.
+        with unittest.mock.patch.object(claude, "NOTICE_TIMEOUT", 0):
+            self.assertEqual(self.start(self.NOTICE, gone, tasks=both)[2].tasks, ["build"])
+        # A turn of its own for anything else.
+        seen = self.start(self.GONE, init)
+        self.assertEqual([s and s.tasks for s in seen], [["tests"], None, ["a turn of Claude's own"]])
 
     def test_the_wait_counts_from_the_last_change(self):
         async def run():

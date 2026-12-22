@@ -115,15 +115,17 @@ its own right after, also when the turn before it failed; several held messages 
 A run also covers what Claude leaves running in the background: commands, subagents and watches. After its last turn
 it goes on until each of them has ended and Claude has taken that in, usually in a turn of its own. The text of those
 turns is added to the last turn's report when the run ends; until then that report is provisional. If the last of them
-fails, the run fails. Meanwhile `status` shows what the run waits for (`waiting`), `send`, `send --after` and `redirect`
-start a new turn, and `interrupt` answers that no turn is running.
+fails, the run fails; one that failed earlier is named in the report. Their tokens count with the turn before them in
+`list`, `usage` and the display. Meanwhile `status` shows what the run waits for (`waiting`), `send`, `send --after`
+and `redirect` start a new turn, and `interrupt` answers that no turn is running.
 
 The run waits for up to `--background-wait SECONDS` (on `start` and `continue`; 600 by default, 0 ends it at once),
 counted from the last time such a task started or ended, a subagent said something or used a tool, or a turn ended.
 After that it ends with the outcome it had, and the tasks end with it. The line `wait` prints, the report and the run's
-`unfinished` (in `wait --json` and `status`) name them. A run that was interrupted doesn't wait, and one that `stop` or
-its `--time-limit` ended says so without naming tasks. Claude Code has to say which tasks run: it does in 2.1.354, and
-by its documentation since 2.1.203. A run of a version that doesn't say so ends after its last turn.
+`unfinished` (in `wait --json` and `status`) name them, and also tasks that had ended but that Claude had not reported
+on yet. A run that was interrupted doesn't wait, and one that `stop` or its `--time-limit` ended says so without naming
+tasks. Claude Code has to say which tasks run: it does in 2.1.354, and by its documentation since 2.1.203. A run of a
+version that doesn't say so ends after its last turn.
 
 If Claude Code ends before it has saved the conversation (say, a job stopped in its first moments), `continue`
 fails and says so: the first message may already have done work, so it is not sent again. Start a new job then.
@@ -444,8 +446,12 @@ What can still go wrong, and when.
 - Turns Claude takes by itself after background work don't count towards `--background-wait`, so one that hangs keeps
   the job running until `stop` or its `--time-limit`. A message sent during such a turn waits for Claude's next tool
   result or the end of the turn, and `send` may answer first that its request is still pending.
+- `send --after` or `redirect` during a turn that Claude takes by itself: if that turn still uses a tool, the message
+  joins it at the tool's result instead of getting a turn to itself. Claude then handles it together with the work it
+  was on, and one report covers both.
 - A background task that ends in the moment between Claude's last tool result and its answer: Claude takes it in without
-  saying so, and the run ends up to 10 seconds later than it could.
+  saying so, and the run ends up to 10 seconds later than it could. It ends without a note about that task, because
+  Claude usually did take it in. With a `--background-wait` under 10 seconds, that limit comes first and names the task.
 - A repeated result: if Claude Code printed the same result twice (never seen), a repeat that names no message
   would count again as one of Claude's own turns (its tokens twice) or, as an error, end the turn running then as
   failed. A late repeat while a later turn runs and another message is held could let the job end Claude after a

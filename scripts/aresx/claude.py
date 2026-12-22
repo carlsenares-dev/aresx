@@ -312,7 +312,8 @@ class Process:
         self.working = False  # a turn runs, ours or one of Claude's own
         self.ran = False  # a turn ran before
         self.tasks = {}  # the background tasks that run: id -> name
-        self.notices = []  # the run ids of ended ones that Claude has not taken in yet
+        self.ended = {}  # the ended ones that Claude has not reported on yet: id -> name
+        self.notices = {}  # those of them that no turn has taken in yet: id -> run id
         self.heard = self.changed = asyncio.get_running_loop().time()  # changed: see Waiting.idle
         self.readable = True  # every line so far could be read
         self.complete = False  # Claude exited by itself and all its output was read
@@ -331,7 +332,8 @@ class Process:
                 self.changed = asyncio.get_running_loop().time()
             self.tasks = tasks
         elif kind == "system" and subtype == "task_notification" and event.get("task_id") in self.tasks:
-            self.notices.append(event.get("run_id"))
+            task = event["task_id"]
+            self.ended[task], self.notices[task] = self.tasks[task], event.get("run_id")
         elif event.get("parent_tool_use_id"):
             self.changed = asyncio.get_running_loop().time()  # a subagent is at work
         elif kind == "user" and tool_results(event):
@@ -342,19 +344,29 @@ class Process:
             origin = event.get("origin")
             if isinstance(origin, dict) and origin.get("kind") == "task-notification":
                 # Not there: an event of a running watch, or a task that an earlier process left unfinished.
-                with suppress(ValueError):
-                    self.notices.remove(origin.get("runId"))
+                task = next((t for t, run in self.notices.items() if run == origin.get("runId")), None)
+                self.notices.pop(task, None)
+            # The turn has said what it had to say about the ones it took in.
+            self.ended = {t: name for t, name in self.ended.items() if t in self.notices}
+
+    def idle(self):
+        """See Waiting.idle."""
+        return 0 if self.working else asyncio.get_running_loop().time() - self.changed
+
+    def unfinished(self):
+        """The names of the background tasks that run, and of the ended ones that Claude has not reported on yet. When
+        an idle Claude begins no turn for these, it usually took them in unseen: see NOTICE_TIMEOUT."""
+        return list({**self.tasks, **(self.ended if self.idle() < NOTICE_TIMEOUT else {})}.values())
 
     def waiting(self):
         """What Claude still does by itself between our turns, or None."""
-        names = list(self.tasks.values())
-        if self.working:
-            return Waiting("Claude is on a turn of its own", names, 0)
-        idle = asyncio.get_running_loop().time() - self.changed
+        names = self.unfinished()
+        if self.working:  # also for something else, such as an event of a watch that is over: that has no name here
+            return Waiting("Claude is on a turn of its own", names or ["a turn of Claude's own"], 0)
+        if self.tasks:
+            return Waiting(f"Still running in the background: {'; '.join(self.tasks.values())}", names, self.idle())
         if names:
-            return Waiting(f"Still running in the background: {'; '.join(names)}", names, idle)
-        if self.notices and idle < NOTICE_TIMEOUT:
-            return Waiting("Claude has yet to take in finished background work", names, idle)
+            return Waiting("Claude has yet to take in finished background work", names, self.idle())
         return None
 
 
@@ -533,7 +545,7 @@ class Session:
                 if not pending.done():
                     pending.set_exception(Disconnected(error))
             self.events.put_nowait({"type": "_exit", "generation": generation, "error": error,
-                                    "complete": process.complete, "unfinished": list(process.tasks.values())})
+                                    "complete": process.complete, "unfinished": process.unfinished()})
 
     async def handle(self, process, line):
         try:

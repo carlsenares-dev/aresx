@@ -41,8 +41,8 @@ end. It gives up after 600 seconds in which none of them started or ended and
 no subagent took a step.
 Pass `--background-wait SECONDS` to `start` or `continue` when the brief asks
 for a longer command, such as a slow test suite. If `unfinished` in the `wait`
-output isn't empty, those tasks were cut off: tell the user, and don't report
-their work as done.
+output isn't empty, those tasks were cut off while they ran or before Claude
+had reported on them: tell the user, and don't report their work as done.
 
 | Request | Arguments to pass to the executable |
 | --- | --- |

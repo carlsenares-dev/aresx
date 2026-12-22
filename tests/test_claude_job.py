@@ -662,8 +662,8 @@ class ClaudeJobs(unittest.TestCase):
             with self.subTest(limit):
                 self.start("--prompt", "bg:one bg:two", "--background-wait", limit)
                 line = self.cli("wait", "sample")
-                self.assertIn("sample: completed, but background work was still running (it ended with the job): "
-                              "background one; background two. Report: ", line)
+                self.assertIn("sample: completed, but background work was still running or not reported on yet (what "
+                              "ran ended with the job): background one; background two. Report: ", line)
                 result = json.loads(self.cli("wait", "sample", "--json"))
                 self.assertEqual((result["state"], result["unfinished"]),
                                  ("completed", ["background one", "background two"]))
@@ -672,10 +672,51 @@ class ClaudeJobs(unittest.TestCase):
                 self.assertTrue(job["runs"][-1]["cleanup_verified"])
                 self.assertEqual([e["tasks"] for e in self.log("background_unfinished")], [result["unfinished"]])
                 self.assertEqual(self.report(), "done: bg:one bg:two (message 1 of this session)\n\n"
-                                 "Still running in the background when this run ended, so not in this report:\n"
-                                 "- background one\n- background two\n")
+                                 "Not in this report: background work that was still running when the run ended, or "
+                                 "that had ended but was not reported on yet:\n- background one\n- background two\n")
                 self.assertTrue(gone(self.calls()[-1]["pid"]))
             self.tearDown_job()
+
+    def test_a_cut_off_names_a_task_that_ended_but_was_not_reported_on(self):
+        # Claude is just about to begin its turn for the task, or on it. It gets no further than the gate `own`.
+        self.start("--prompt", "slow bg:one+", "--background-wait", "0")
+        self.reached("final")
+        self.open("one")
+        self.until((self.work / "one.noticed").exists)
+        self.open("final")
+        result = json.loads(self.cli("wait", "sample", "--json"))
+        self.assertEqual((result["state"], result["unfinished"]), ("completed", ["background one"]))
+        self.assertTrue(self.report().endswith("not reported on yet:\n- background one\n"))
+        self.assertIn("still running or not reported on yet", self.cli("wait", "sample"))
+
+    def test_claude_dies_on_its_turn_for_a_task_that_ended(self):
+        self.leave_running("bg:one+")
+        self.open("one")
+        self.reached("own")
+        os.kill(self.calls()[-1]["pid"], signal.SIGKILL)
+        result = json.loads(self.cli("wait", "sample", "--json", code=1))
+        self.assertEqual((result["state"], result["unfinished"]), ("failed", ["background one"]))
+
+    def test_claudes_own_turns_count_in_every_sum_of_tokens(self):
+        def sums():
+            [row] = json.loads(self.cli("list", "--json"))
+            [shown] = json.loads(self.cli("overview", "--json"))["jobs"]
+            [used] = json.loads(self.cli("usage", "--json"))["groups"].values()
+            self.assertEqual(shown["tokens"], row["tokens"])
+            return row["tokens"]["input"], shown["run_tokens"]["input"], used["input"], used["turns"]
+
+        self.leave_running("bg:one bg:two")
+        for number, name in enumerate(("one", "two"), 1):
+            self.open(name)
+            self.until(lambda: len(self.log("own_turn")) == number)
+            self.assertEqual(sums(), (10 + 10 * number, 10 + 10 * number, 10 + 10 * number, 1))  # each turn takes 10
+        self.cli("wait", "sample")
+        self.assertEqual(sums(), (30, 30, 30, 1))
+        self.cli("continue", "sample", "and this", "--wait")
+        self.assertEqual(sums(), (40, 10, 40, 2))
+        job = self.status()
+        self.assertEqual([t["tokens"]["input"] for t in job["turns"]], [10, 10])
+        self.assertEqual(job["token_total"]["input"], 40)
 
     def test_a_continue_sets_its_own_background_wait(self):
         self.start("--prompt", "first", "--wait")
@@ -694,6 +735,20 @@ class ClaudeJobs(unittest.TestCase):
         self.cli("interrupt", "sample")
         self.assertIn("interrupted, but background work was still running", self.cli("wait", "sample", code=2))
         self.assertEqual(self.status()["runs"][-1]["unfinished"], ["background one"])
+
+    def test_an_interrupt_ends_a_run_whose_last_turn_had_failed(self):
+        self.leave_running("fail bg:one+ bg:two")
+        self.open("one")
+        self.reached("own")
+        self.until(lambda: self.waiting() == "Claude is on a turn of its own")
+        with subprocess.Popen(CLAUDE_JOB + ["send", "sample", "--after", "later"], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as message:
+            self.until(lambda: self.states() == ["accepted", "held"])
+            self.assertIn("Interrupt accepted", self.cli("interrupt", "sample"))
+            self.assertIn("Cancelled by an interrupt", message.communicate(timeout=20)[1])
+        result = json.loads(self.cli("wait", "sample", "--timeout", "10", "--json", code=1))
+        self.assertEqual((result["state"], result["error"]), ("failed", "API Error: overloaded"))
+        self.assertIn("background two", result["unfinished"])
 
     def test_no_wait_without_background_tasks_or_word_of_them(self):
         for prompt in ("first", "bg:one"):

@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CLAUDE_JOB = [sys.executable, str(ROOT / "scripts/claude-job")]
 CODEX_JOB = [sys.executable, str(ROOT / "scripts/codex-job")]
 FAKE_CLAUDE = ROOT / "tests/fake-claude.py"
-REPORT_TAIL = "Still running in the background when this run ended, so not in this report:"
+REPORT_TAIL = ("Not in this report: background work that was still running when the run ended, or that had ended but "
+               "was not reported on yet:")
 RUNNING = "Still running in the background: "
 OWN_TURN = "Claude is on a turn of its own"
 TAKE_IN = "Claude has yet to take in finished background work"
@@ -260,7 +261,7 @@ class OutsideBackground(unittest.TestCase):
     def assert_wait_line(self, result, *, label="sample", code=0):
         summary = f"{label}: {result['state']}"
         if result["unfinished"]:
-            summary += ", but background work was still running (it ended with the job): "
+            summary += ", but background work was still running or not reported on yet (what ran ended with the job): "
             summary += "; ".join(result["unfinished"])
         lines = self.cli("wait", label, code=code).strip().splitlines()
         self.assertTrue(lines)
@@ -351,6 +352,17 @@ class OutsideBackground(unittest.TestCase):
         self.assert_report(Path(result["report"]).read_text(), "done: bg:amber", "amber noticed")
         self.assert_stable(result)
 
+    def test_background_limit_names_a_finished_task_that_claude_has_not_taken_in(self):
+        self.extend_fixture(delay="amber")
+        self.start("bg:amber", "--background-wait", "1")
+        self.open_gate("amber")
+        self.reached("takein.reached")
+        result = self.wait(tasks=("background amber",))
+        report = Path(result["report"]).read_text()
+        self.assert_report(report, "done: bg:amber", REPORT_TAIL, "- background amber")
+        self.assert_wait_line(result)
+        self.assert_stable(result, gates=("takein",))
+
     def test_own_turn_starts_another_task(self):
         self.start("bg:amber>birch+")
         self.waiting(RUNNING + "background amber")
@@ -417,7 +429,8 @@ class OutsideBackground(unittest.TestCase):
         self.waiting(RUNNING + "background birch")
         self.open_gate("birch")
         result = self.wait()
-        self.assert_report(Path(result["report"]).read_text(), "done: bg:amber! bg:birch", "birch noticed")
+        self.assert_report(Path(result["report"]).read_text(), "done: bg:amber! bg:birch",
+                           "The agent then began a turn by itself, which failed: api_error", "birch noticed")
 
     def test_steering_starts_a_turn_and_supersedes_earlier_own_text(self):
         for command, options in (("send", ()), ("send", ("--after",)), ("redirect", ())):
@@ -490,7 +503,7 @@ class OutsideBackground(unittest.TestCase):
         self.waiting(RUNNING + "background birch")
         until(lambda: time.monotonic() >= first + 3.2, 3)
         self.waiting(RUNNING + "background birch")
-        self.wait(tasks=("background birch",))
+        self.wait(tasks=("background birch", "background amber"))  # Claude has not reported on amber yet either
 
     def test_background_limit_restarts_when_a_turn_ends(self):
         self.start("bg:amber", "--background-wait", "3")
