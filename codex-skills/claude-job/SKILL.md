@@ -35,6 +35,15 @@ To wait, run `wait LABEL --timeout 300 --json` and repeat it while it exits
 with 3 (still running). Exit 0 means completed, 1 failed, 2 interrupted or
 stopped. Read the report to summarize the result.
 
+The job goes on while commands or subagents that Claude left in the
+background run, and what Claude says about them is added to the report at the
+end. It gives up after 600 seconds in which none of them started or ended and
+no subagent took a step.
+Pass `--background-wait SECONDS` to `start` or `continue` when the brief asks
+for a longer command, such as a slow test suite. If `unfinished` in the `wait`
+output isn't empty, those tasks were cut off while they ran or before Claude
+had reported on them: tell the user, and don't report their work as done.
+
 | Request | Arguments to pass to the executable |
 | --- | --- |
 | List jobs (Codex and Claude) | `list`, or `list --all` for all owner labels |

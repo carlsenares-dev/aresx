@@ -156,6 +156,9 @@ class Session:
     def held(self):
         return ()  # Codex answers with the turn that took a message
 
+    def waiting(self):
+        return None  # a turn that has ended is all of it
+
     def settle(self):
         return []  # thread history tells the next run what this one missed
 

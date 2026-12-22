@@ -53,6 +53,11 @@ def arguments(argv, kind="codex"):
         c.add_argument("-s", "--sandbox", choices=MODES, help="default workspace-write" if first else None)
         c.add_argument("--time-limit", type=float, metavar="SECONDS",
                        help="stop the job's run (this turn and its queue) if it is still going after SECONDS")
+        if kind == "claude":
+            c.add_argument("--background-wait", type=float, metavar="SECONDS", default=worker.BACKGROUND_WAIT,
+                           help="how long the run waits for what Claude left running in the background, counted from "
+                           "the last turn, the last task that started or ended, or a subagent's last step (default "
+                           "%(default)s, 0: end at once)")
         c.add_argument("--wait", action="store_true", help="wait for the turn and queued follow-ups")
 
     start = command("start", "Start a job from a brief, prompt or standard input.")
@@ -148,11 +153,20 @@ def time_limit(args):
     return limit
 
 
-def prepare_run(job, limit=None):
+def background_wait(args):
+    wait = getattr(args, "background_wait", None)
+    if wait is not None and (not math.isfinite(wait) or wait < 0):
+        raise JobError("The background wait must be zero or a positive number of seconds")
+    return wait
+
+
+def prepare_run(job, limit=None, background=None):
     job.update(state="starting", error=None, owner=None, guardian=None)
     job["runs"].append({"started": store.stamp(), "ended": None})
     if limit is not None:
         job["runs"][-1]["deadline"] = time.time() + limit  # the supervisor stops the run then
+    if background is not None:
+        job["runs"][-1]["background_wait"] = background
     req = job["requests"][-1]
     req["run"] = len(job["runs"])
     if req["message"]:
@@ -179,7 +193,7 @@ def start(args, kind="codex"):
     processes.eligible()
     path = store.directory(args.label)
     AGENTS[kind].check_options(args.model, args.effort)
-    limit = time_limit(args)
+    limit, background = time_limit(args), background_wait(args)
     if args.ask_for_approval != "never":
         raise JobError("Jobs support only approval policy never")
     for pair in args.config:
@@ -218,7 +232,7 @@ def start(args, kind="codex"):
             if args.brief:
                 store.atomic(staging / "brief.md", raw)
             req = store.request(staging, job, "start", text)
-            prepare_run(job, limit)
+            prepare_run(job, limit, background)
             store.save(staging, job)
             try:
                 staging.rename(path)
@@ -258,7 +272,7 @@ def submit(args):
             action = "after"
     if text is not None:
         check_text(text)
-    limit = time_limit(args)
+    limit, background = time_limit(args), background_wait(args)
     original = store.read(path)
     wait = getattr(args, "wait", False)
     if wait:
@@ -306,7 +320,7 @@ def submit(args):
                 store.save(path, job)
                 raise JobError(problem)
             if not busy:
-                prepare_run(job, limit)
+                prepare_run(job, limit, background)
             store.save(path, job)
             if not busy:
                 begin(path, job, deadline)
@@ -440,10 +454,18 @@ def wait_for(path, timeout, as_json, run=None, job_id=None):
             code = 3 if pending else store.CODES[state]
             report = store.run_report(job, batch)
             error = batch.get("error", job["error"])
+            unfinished = batch.get("unfinished", [])
             if as_json:
-                emit(dict(label=path.name, state=state, exit_code=code, report=report, error=error))
+                emit(dict(label=path.name, state=state, exit_code=code, report=report, error=error,
+                          unfinished=unfinished))
             else:
-                terminal.print_line(f"{path.name}: {'timed out' if pending else state}. Report: {report or '(none)'}")
+                left = ""
+                if unfinished and not pending:
+                    ended = " (what ran ended with the job)" if batch.get("cleanup_verified") else ""
+                    left = (f", but background work was still running or not reported on yet{ended}: "
+                            f"{'; '.join(unfinished)}")
+                terminal.print_line(f"{path.name}: {'timed out' if pending else state}{left}. "
+                                    f"Report: {report or '(none)'}")
                 if error:
                     print(terminal.escape(error, multiline=True), file=sys.stderr)
             return code

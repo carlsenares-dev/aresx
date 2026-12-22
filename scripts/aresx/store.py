@@ -224,7 +224,7 @@ def ledger(path, job, *, required=False):
             for turn in pending:
                 if epoch(turn["ended"]) >= cutoff:
                     row = {k: turn[k] for k in ("model", "effort", "sandbox", "duration", "outcome")}
-                    keep.append(dict(row, **turn["tokens"], time=turn["ended"], label=path.name,
+                    keep.append(dict(row, **turn_tokens(turn), time=turn["ended"], label=path.name,
                                      lead=job["lead"], turn=turn["number"], job_id=job["id"], run=turn["run"],
                                      agent=job["agent"], turn_id=turn["id"], tokens_known=turn["tokens_known"]))
             atomic(file, b"".join(encoded(row) for row in keep))
@@ -233,6 +233,23 @@ def ledger(path, job, *, required=False):
     except Busy:
         if required:
             raise
+
+
+def turn_tokens(turn):
+    """What a turn counts for in every sum: its own tokens and those of the turns the agent then took by itself."""
+    own = turn.get("own_tokens") or tokens()
+    return {k: turn["tokens"][k] + own[k] for k in FIELDS}
+
+
+def add_own_tokens(path, job, used):
+    """Count a turn that the agent took by itself with the last one of ours. That is an earlier run's when this one has
+    none yet: the agent then still dealt with what that run had left behind."""
+    turn = run_turn(job, job["runs"][-1]) or next(reversed(job["turns"]), None)
+    if turn:
+        own = turn.get("own_tokens") or tokens()
+        # Its row in the ledger is replaced, or first written when the turn ends.
+        turn.update(own_tokens={k: own[k] + used[k] for k in FIELDS}, posted=False)
+        ledger(path, job)
 
 
 def run_turn(job, run):
@@ -254,11 +271,22 @@ def report_file(path, turn):
     return path / f"report-{turn['number']}.md"
 
 
+def extend_report(path, turn, texts):
+    """Add paragraphs to a turn's report, in one replacement of the file."""
+    file = report_file(path, turn)
+    report = b""
+    if private.exists(file):
+        with private.open_file(file, "rb") as stream:
+            report = stream.read()
+    atomic(file, b"\n".join([report] * bool(report) + [f"{text}\n".encode() for text in texts]))
+
+
 def finish_run(job):
     runs = job.get("runs", [])
     if runs and not runs[-1]["ended"]:
         report = run_report(job, runs[-1])
         runs[-1].update(ended=stamp(), state=job["state"], error=job["error"], report=report)
+        runs[-1].pop("waiting", None)
 
 
 def stop_file(path, job):
@@ -543,18 +571,22 @@ def new(agent, label, lead, worktree, model, effort, sandbox, **extra):
                 token_total=tokens(), **extra)
 
 
+def sum_tokens(turns):
+    counts = [turn_tokens(turn) for turn in turns]
+    return {k: sum(count[k] for count in counts) for k in FIELDS}
+
+
 def summary(job):
     row = {k: job[k] for k in ("label", "agent", "lead", "state", "model", "effort", "sandbox",
                                "started", "last_activity")}
     row["quiet"] = job["state"] in BUSY and time.time() - epoch(job["last_activity"]) >= 1200
-    row["tokens"] = {k: sum(t["tokens"][k] for t in job["turns"]) for k in FIELDS}
+    row["tokens"] = sum_tokens(job["turns"])
     return row
 
 
 def run_tokens(job):
     """The current run's tokens alone (a continued job's earlier runs left out)."""
-    number = len(job["runs"])
-    return {k: sum(t["tokens"][k] for t in job["turns"] if t.get("run") == number) for k in FIELDS}
+    return sum_tokens(t for t in job["turns"] if t.get("run") == len(job["runs"]))
 
 
 @contextmanager

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -36,11 +37,18 @@ def shape(event):
         return "receipt", tuple(event["response"]["response"]["cancelled"])
     if kind == "system" and event["subtype"] in ("init", "task_notification"):
         return (event["subtype"],)
+    if kind == "system" and event["subtype"] == "background_tasks_changed":
+        return "tasks", len(event["tasks"])
     if kind == "result":
         origin = event.get("origin")
         return ("result", tuple(event.get("user_message_uuids", ())), event["is_error"], event.get("terminal_reason"),
                 origin["kind"] if isinstance(origin, dict) else origin)
     return None
+
+
+def empty(event):
+    """The result of an own turn in which Claude did nothing: a later one answered its notification too."""
+    return not event["is_error"] and not event["result"] and not event["usage"]["input_tokens"]
 
 
 def raw(event):
@@ -132,7 +140,7 @@ class Turns(unittest.TestCase):
                 "dropped": {e["command_uuid"]: "cancelled" for e in events
                             if e["type"] == "command_lifecycle" and e["state"] == "cancelled"
                             and e["command_uuid"] not in started},
-                "own": sum(not ids for _, ids, *_ in results),
+                "own": sum(shape(e)[1] == () and not empty(e) for e in events if e["type"] == "result"),
                 "input": sum(e["usage"]["input_tokens"] for e in events if e["type"] == "result"), "held": []}
 
     def test_recorded_output(self):
@@ -238,6 +246,11 @@ class Bookkeeping(unittest.TestCase):
             "background_error": ([1, 2], ["completed"] * 2, ["answer A", "answer B"]),
             "steer_into_background_turn": ([1, 2], ["completed"] * 2, ["answer A", "task noticed, answer B"]),
             "redirect_during_background_turn": ([1, None, 2], ["completed"] * 2, ["answer A", "answer D"]),
+            "background_watch": ([1], ["completed"], ["answer A"]),
+            "background_done_during_tool": ([1], ["completed"], ["answer A, task noticed"]),
+            "background_done_before_interrupt": ([1, 2], ["interrupted", "completed"], ["", "answer D"]),
+            "background_stopped": ([1, 2], ["completed"] * 2, ["answer A", "answer B"]),
+            "background_unfinished_at_resume": ([1, 2], ["completed"] * 2, ["answer A", "answer B"]),
         }
         for name, (turns, outcomes, reports) in expected.items():
             with self.subTest(name):
@@ -250,11 +263,34 @@ class Bookkeeping(unittest.TestCase):
                 self.assertEqual([Path(t["report"]).read_text().strip() for t in job["turns"]], reports)
                 results = [e for e in outputs(name) if e["type"] == "result"]
                 self.assertEqual(job["token_total"]["input"], sum(e["usage"]["input_tokens"] for e in results))
-                own = [e["usage"]["input_tokens"] for e in results if "user_message_uuids" not in e]
+                own = [e["usage"]["input_tokens"] for e in results if "user_message_uuids" not in e and not empty(e)]
                 rows = [json.loads(line) for line in (path.parent / "ledger.jsonl").read_text().splitlines()]
-                self.assertEqual(sum(r["input"] for r in rows), job["token_total"]["input"] - sum(own))
+                # Claude's own turns count in every sum, but in no turn of ours.
+                self.assertEqual([t["tokens"]["input"] for t in job["turns"]],
+                                 [e["usage"]["input_tokens"] for e in results if "user_message_uuids" in e])
+                self.assertEqual(len(rows), len(job["turns"]))
+                self.assertEqual({sum(r["input"] for r in rows), store.summary(job)["tokens"]["input"],
+                                  store.run_tokens(job)["input"]}, {job["token_total"]["input"]})
                 log = [json.loads(line) for line in (path / "events.jsonl").read_text().splitlines()]
                 self.assertEqual(sum(e["type"] == "own_turn" for e in log), len(own))
+
+    def test_an_own_turn_before_the_runs_first_turn_counts_with_the_job(self):
+        own = {"type": "result", "subtype": "success", "is_error": False, "result": "noticed",
+               "origin": {"kind": "task-notification"}, "usage": {"input_tokens": 3, "output_tokens": 1}}
+        path, worker, job = self.run_events("steer_joins")
+        with store.edit(path) as record:
+            record["runs"].append({"started": store.stamp(), "ended": None})
+        before = job["token_total"]["input"]
+        for out in worker.agent.translate(own):
+            worker.notification(out)
+        job = store.read(path)
+        [row] = [json.loads(line) for line in (path.parent / "ledger.jsonl").read_text().splitlines()]
+        self.assertEqual((store.summary(job)["tokens"]["input"], row["input"], job["token_total"]["input"]),
+                         (before + 3,) * 3)
+        path, worker = self.job(["A"])  # no turn at all yet: nothing to count it with but the job's total
+        for out in worker.agent.translate(own):
+            worker.notification(out)
+        self.assertEqual(store.read(path)["token_total"]["input"], 3)
 
     def test_a_repeated_result_adds_no_tokens_and_no_turn(self):
         events = outputs("held_message")
@@ -329,6 +365,153 @@ class Bookkeeping(unittest.TestCase):
                          ([], "cancelled", "failed", "interrupted"))
 
 
+class Background(unittest.TestCase):
+    """What claude.py says about the work Claude does by itself, event by event."""
+
+    def play(self, rows):
+        """Give the recorded input and output to a process and its session. Returns, for the time after each row, what
+        Claude still does by itself, or "busy" while the worker has a turn or a message there."""
+        one = session(())
+
+        async def run():
+            one.process = claude.Process(None)
+            seen = []
+            for row in rows:
+                if row.get("in") in tuple("ABCD"):
+                    one.messages[row["in"]] = "held"
+                elif "out" in row:
+                    one.process.observe(row["out"])
+                    one.translate(raw(row["out"]))
+                seen.append("busy" if one.turn or one.held() else one.waiting())
+            return seen
+        return asyncio.run(run())
+
+    def test_never_done_while_claude_goes_on_by_itself(self):
+        def printed(row):
+            return row.get("out", {}).get("type") in ("system", "result")
+
+        checked = 0
+        for name, rows in TRACES.items():
+            if "killed" in name:
+                continue
+            resumed = next((i for i, row in enumerate(rows) if row.get("in") == "resume"), len(rows))
+            for part in filter(None, (rows[:resumed], rows[resumed:])):  # each process has its own state
+                seen = self.play(part)
+                for i, state in enumerate(seen):
+                    # What Claude prints before it is sent anything else, it prints by itself.
+                    own = part[i + 1:next((j for j in range(i + 1, len(part)) if "in" in part[j]), len(part))]
+                    if i and any(map(printed, own)):
+                        with self.subTest(name, row=i):
+                            self.assertIsNotNone(state)
+                            checked += 1
+                with self.subTest(name, row="last"):
+                    # Only a process that was killed leaves a task behind.
+                    left = ["background release"] if part[-1] == {"exit": -9} else None
+                    self.assertEqual(seen[-1] and seen[-1].tasks, left)
+        self.assertGreater(checked, 100)
+
+    def test_the_tasks_have_names(self):
+        [started] = self.start(tasks=[
+            {"task_id": "t1", "description": "run\n the   tests"}, {"task_id": "t2"},
+            {"task_id": "t3", "description": "watch files", "ambient": True}])
+        self.assertEqual(started.tasks, ["run the tests", "t2"])
+        self.assertEqual(started.reason, "Still running in the background: run the tests; t2")
+
+    def start(self, *later, tasks=({"task_id": "t1", "run_id": "r1", "description": "tests"},)):
+        """Turn A, which leaves these tasks running, then more events: what Claude still does after A and each."""
+        events = [{"type": "command_lifecycle", "command_uuid": "A", "state": "started"},
+                  {"type": "system", "subtype": "background_tasks_changed", "tasks": list(tasks)},
+                  {"type": "result", "subtype": "success", "is_error": False, "result": "ok",
+                   "user_message_uuids": ["A"]},
+                  *later]
+        return self.play([{"in": "A"}] + [{"out": e} for e in events])[3:]
+
+    NOTICE = {"type": "system", "subtype": "task_notification", "task_id": "t1", "run_id": "r1", "status": "completed"}
+    GONE = {"type": "system", "subtype": "background_tasks_changed", "tasks": []}
+    INIT = {"type": "system", "subtype": "init"}
+
+    def own(self, **origin):
+        return {"type": "result", "subtype": "success", "is_error": False, "result": "noticed",
+                "origin": {"kind": "task-notification", **origin}}
+
+    def test_an_ended_task_is_waited_for_until_claude_took_it_in(self):
+        init = dict(self.INIT, permissionMode="bypassPermissions")
+        for origin in ({"runId": "r1"}, {}):  # an older version names no run, neither here nor in the notification
+            notice = self.NOTICE if origin else {k: v for k, v in self.NOTICE.items() if k != "run_id"}
+            for order in ([notice, self.GONE, init, self.own(**origin)], [notice, init, self.GONE, self.own(**origin)],
+                          [notice, init, self.own(**origin), self.GONE]):
+                with self.subTest([e.get("subtype") for e in order], origin=origin):
+                    seen = self.start(*order)
+                    self.assertTrue(all(seen[:4]), seen)
+                    self.assertIsNone(seen[4])
+        # The result of another task's turn leaves it open.
+        other = dict(self.NOTICE, task_id="t2", run_id="r2")
+        both = [{"task_id": "t1", "description": "tests"}, {"task_id": "t2", "description": "build"}]
+        seen = self.start(other, self.NOTICE, self.GONE, init, self.own(runId="r2"), tasks=both)
+        self.assertEqual(seen[-1].reason, "Claude has yet to take in finished background work")
+
+    def test_an_ended_task_that_gets_no_turn_is_waited_for_a_moment_only(self):
+        [_, _, waits] = self.start(self.NOTICE, self.GONE)
+        self.assertEqual((waits.reason, waits.tasks), ("Claude has yet to take in finished background work", ["tests"]))
+        with unittest.mock.patch.object(claude, "NOTICE_TIMEOUT", 0):
+            self.assertIsNone(self.start(self.NOTICE, self.GONE)[2])
+        for other in ("a foreground command", "an ambient task"):
+            self.assertIsNone(self.start(self.GONE, dict(self.NOTICE, task_id=other))[2])
+
+    def test_a_task_stays_named_until_claude_has_reported_on_it(self):
+        init = dict(self.INIT, permissionMode="bypassPermissions")
+        tool = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t"}]}}
+        seen = self.start(self.NOTICE, self.GONE, init, tool, self.own(runId="r1"))
+        self.assertEqual([s and s.tasks for s in seen], [["tests"]] * 5 + [None])
+        # It goes with the turn that took it in at a tool result; the other task's waits for a turn of its own.
+        both = [{"task_id": "t1", "description": "tests"}, {"task_id": "t2", "description": "build"}]
+        late = dict(self.NOTICE, task_id="t2", run_id="r2")
+        gone = dict(self.GONE, tasks=both[1:])
+        seen = self.start(self.NOTICE, gone, init, tool, late, self.GONE, self.own(runId="r1"), tasks=both)
+        self.assertEqual([sorted(s.tasks) for s in seen], [["build", "tests"]] * 7 + [["build"]])
+        # An idle Claude that let the moment pass took it in unseen: only the one that runs is left.
+        with unittest.mock.patch.object(claude, "NOTICE_TIMEOUT", 0):
+            self.assertEqual(self.start(self.NOTICE, gone, tasks=both)[2].tasks, ["build"])
+        # A turn of its own for anything else.
+        seen = self.start(self.GONE, init)
+        self.assertEqual([s and s.tasks for s in seen], [["tests"], None, ["a turn of Claude's own"]])
+
+    def test_the_wait_counts_from_the_last_change(self):
+        async def run():
+            process = claude.Process(None)
+            clock = 100.0
+            with unittest.mock.patch.object(asyncio.get_running_loop(), "time", lambda: clock):
+                for event, at, idle in (
+                        ({"type": "result"}, 100, None), (self.tasks("a"), 110, 0), (self.tasks("a"), 120, 10),
+                        ({"type": "keep_alive"}, 130, 20), (self.tasks("a", "b"), 140, 0), (self.tasks("b"), 150, 0),
+                        ({"type": "assistant", "parent_tool_use_id": "agent"}, 155, 0), ({"type": "assistant"}, 158, 3),
+                        (self.INIT, 160, 0), ({"type": "assistant"}, 900, 0), (self.own(), 1000, 0),
+                        ({"type": "keep_alive"}, 1007, 7)):
+                    clock = float(at)
+                    process.observe(event)
+                    waits = process.waiting()
+                    self.assertEqual(waits and waits.idle, idle, (event, at))
+        asyncio.run(run())
+
+    def test_a_subagent_at_work_restarts_the_wait(self):
+        """In the recorded order: its command's result and its last words come after our turn's result."""
+        async def run():
+            process, idle, minutes = claude.Process(None), [], iter(range(1000))
+            with unittest.mock.patch.object(asyncio.get_running_loop(), "time", lambda: clock):
+                for event in outputs("background_subagent"):
+                    clock = 60.0 * next(minutes)
+                    process.observe(event)
+                    waits = process.waiting()
+                    if waits and event.get("parent_tool_use_id") and not process.working:
+                        idle.append((event["type"], waits.idle))
+            return idle
+        self.assertEqual(asyncio.run(run()), [("user", 0), ("assistant", 0)])
+
+    @staticmethod
+    def tasks(*names):
+        return {"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": n} for n in names]}
+
+
 class StandIn(unittest.TestCase):
     """fake-claude.py prints what the real CLI printed."""
 
@@ -369,8 +552,9 @@ class StandIn(unittest.TestCase):
                 elif action == "open":
                     (base / value).touch()
                     continue
-                elif action == "results":
-                    wait(lambda: sum(bool(r) and r[0] == "result" for r in rows) >= int(value))
+                elif action in ("results", "notified"):
+                    kind = {"results": "result", "notified": "task_notification"}[action]
+                    wait(lambda: sum(bool(r) and r[0] == kind for r in rows) >= int(value))
                     continue
                 proc.stdin.write(json.dumps(packet) + "\n")
                 proc.stdin.flush()
@@ -395,6 +579,18 @@ class StandIn(unittest.TestCase):
                                       "send C x", "interrupt", "results 1"],
             "interrupt_during_final_text": ["send A slow", "reached final", "send B x", "interrupt", "results 1"],
             "background_done_during_turn": None,
+            "background_outlives_turn": ["send A bg:one", "results 1", "open one", "results 2"],
+            "background_two_tasks": ["send A bg:one bg:two", "results 1", "open one", "results 2", "open two",
+                                     "results 3"],
+            "background_tasks_end_together": ["send A bg:one bg:two slow", "reached final", "open two", "notified 1",
+                                              "open one", "notified 2", "open final", "results 3"],
+            "background_starts_another": ["send A bg:one>two", "results 1", "open one", "results 2", "open two",
+                                          "results 3"],
+            "background_done_during_tool": ["send A bg:one hold", "reached release", "open one", "notified 1",
+                                            "open release", "results 1"],
+            "background_done_before_interrupt": ["send A bg:one hold", "reached release", "open one", "notified 1",
+                                                 "interrupt", "results 1", "send D x", "results 2"],
+            "background_turn_fails": ["send A bg:one!", "results 1", "open one", "results 2"],
             "steer_into_background_turn": ["send A background", "reached own", "send B x", "open own", "results 2"],
             "redirect_during_background_turn": ["send A background", "reached own", "send B x", "interrupt", "send D x",
                                                 "results 3"],

@@ -2,7 +2,7 @@
 
 One Claude Code process serves a run. Each message goes to its standard input as a stream-json user message whose
 uuid is the message's client id, and Claude acknowledges it with a command_lifecycle event (`queued`). What happens to
-it then is Claude's decision, and this side only follows what Claude reports (seen with Claude Code 2.1.348, recorded
+it then is Claude's decision, and this side only follows what Claude reports (seen with Claude Code 2.1.354, recorded
 in tests/claude-traces.json by tests/record-claude-traces.py):
 
 - `started` is the moment Claude takes a message. While a turn runs, that is its next tool result, and the message
@@ -14,6 +14,24 @@ in tests/claude-traces.json by tests/record-claude-traces.py):
   is from a turn Claude started by itself, for example because a background task finished.
 
 So a message is held from the moment it is sent until Claude says started or cancelled, or its process ends.
+
+Commands, subagents and watches that Claude runs in the background outlive the turn that started them (also a command
+that Claude Code moved there at its timeout), and end with the process. What it prints about them, in this order:
+
+- `background_tasks_changed` names every task that runs, at each change. The first one with a new task comes before the
+  tool result of the call that started it, so before that turn's result. (Documented for 2.1.203 and later. A version
+  that prints none is not waited for.)
+- `task_notification` says that a task ended, right before the `background_tasks_changed` without it. (A command that
+  took a few seconds in the foreground gets one too. No `background_tasks_changed` named it, and nothing follows.)
+- Then Claude takes the notification in, in one of two ways. At the next tool result of a running turn, ours or its
+  own, it joins that turn: nothing more is printed about it, and no other turn follows (an interrupted turn swallows it
+  too). Otherwise Claude begins a turn of its own once it is free, also after a turn that was writing its last answer.
+  That turn's result has the origin task-notification and the task's run id. Two that waited together get a result
+  each, the first of them empty.
+
+So between our turns Claude is done when no task runs, no notification waits, and no turn of its own runs. What a
+subagent does in the meantime, its messages and tool results, is printed with a parent_tool_use_id. A command prints
+nothing until it ends.
 """
 import asyncio
 from collections import deque
@@ -28,7 +46,7 @@ import uuid
 
 from . import processes, store
 from .processes import Disconnected, JobError, Rejected
-from .worker import Retry, TurnEnded
+from .worker import Retry, TurnEnded, Waiting
 
 NAME = "Claude"
 DEFAULT_MODEL = "opus"
@@ -43,6 +61,9 @@ STEER_TIMEOUT = 10
 # turn it waits for MCP servers (30 s for one that doesn't answer, more if the user allows more).
 IDLE_TIMEOUT = 60
 FIRST_TURN_TIMEOUT = 180
+# How long an idle Claude may take to begin its turn for a background task that ended. It begins at once, but a task
+# that ended between a turn's last tool result and the request after it went into that turn unseen, and gets no other.
+NOTICE_TIMEOUT = 10
 # After Claude exits, how long its output may still arrive. A descendant that inherited the pipe can hold it open.
 READ_GRACE = 2
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}")
@@ -270,6 +291,17 @@ def usage_tokens(usage):
             "reasoning": int((usage.get("output_tokens_details") or {}).get("thinking_tokens") or 0)}
 
 
+def tool_results(event):
+    """The tool results in a user event. A message's own text is a string or other blocks."""
+    content = (event.get("message") or {}).get("content")
+    return [b for b in content if b.get("type") == "tool_result"] if isinstance(content, list) else []
+
+
+def task_name(task):
+    """A background task's description on one line, or its id."""
+    return " ".join(str(task.get("description") or "").split())[:200] or str(task.get("task_id"))
+
+
 class Process:
     """One Claude Code process and what its output has shown so far. Kept by the reader as lines arrive, so it can be
     ahead of what the worker has translated."""
@@ -279,19 +311,63 @@ class Process:
         self.started = set()  # messages Claude said it started on
         self.working = False  # a turn runs, ours or one of Claude's own
         self.ran = False  # a turn ran before
-        self.heard = asyncio.get_running_loop().time()
+        self.tasks = {}  # the background tasks that run: id -> name
+        self.ended = {}  # the ended ones that Claude has not reported on yet: id -> name
+        self.notices = {}  # those of them that no turn has taken in yet: id -> run id
+        self.heard = self.changed = asyncio.get_running_loop().time()  # changed: see Waiting.idle
         self.readable = True  # every line so far could be read
         self.complete = False  # Claude exited by itself and all its output was read
 
     def observe(self, event):
-        kind, state = event.get("type"), event.get("state")
+        kind, state, subtype = event.get("type"), event.get("state"), event.get("subtype")
         if kind == "command_lifecycle" and state == "started":
             self.started.add(event.get("command_uuid"))
             self.working = True
-        elif kind == "system" and event.get("subtype") == "init":
+        elif kind == "system" and subtype == "init":
             self.working = True  # each turn begins with one, Claude's own turns included
+        elif kind == "system" and subtype == "background_tasks_changed":
+            # Ambient tasks are Claude Code's own (a file watcher, say), not work for the job.
+            tasks = {t.get("task_id"): task_name(t) for t in event.get("tasks") or [] if not t.get("ambient")}
+            if tasks.keys() != self.tasks.keys():
+                self.changed = asyncio.get_running_loop().time()
+            self.tasks = tasks
+        elif kind == "system" and subtype == "task_notification" and event.get("task_id") in self.tasks:
+            task = event["task_id"]
+            self.ended[task], self.notices[task] = self.tasks[task], event.get("run_id")
+        elif event.get("parent_tool_use_id"):
+            self.changed = asyncio.get_running_loop().time()  # a subagent is at work
+        elif kind == "user" and tool_results(event):
+            self.notices.clear()  # they go to Claude with this result
         elif kind == "result":
             self.working, self.ran = False, True
+            self.changed = asyncio.get_running_loop().time()
+            origin = event.get("origin")
+            if isinstance(origin, dict) and origin.get("kind") == "task-notification":
+                # Not there: an event of a running watch, or a task that an earlier process left unfinished.
+                task = next((t for t, run in self.notices.items() if run == origin.get("runId")), None)
+                self.notices.pop(task, None)
+            # The turn has said what it had to say about the ones it took in.
+            self.ended = {t: name for t, name in self.ended.items() if t in self.notices}
+
+    def idle(self):
+        """See Waiting.idle."""
+        return 0 if self.working else asyncio.get_running_loop().time() - self.changed
+
+    def unfinished(self):
+        """The names of the background tasks that run, and of the ended ones that Claude has not reported on yet. When
+        an idle Claude begins no turn for these, it usually took them in unseen: see NOTICE_TIMEOUT."""
+        return list({**self.tasks, **(self.ended if self.idle() < NOTICE_TIMEOUT else {})}.values())
+
+    def waiting(self):
+        """What Claude still does by itself between our turns, or None."""
+        names = self.unfinished()
+        if self.working:  # also for something else, such as an event of a watch that is over: that has no name here
+            return Waiting("Claude is on a turn of its own", names or ["a turn of Claude's own"], 0)
+        if self.tasks:
+            return Waiting(f"Still running in the background: {'; '.join(self.tasks.values())}", names, self.idle())
+        if names:
+            return Waiting("Claude has yet to take in finished background work", names, self.idle())
+        return None
 
 
 class Session:
@@ -340,6 +416,9 @@ class Session:
 
     def held(self):
         return [m for m, state in self.messages.items() if state != "started"]
+
+    def waiting(self):
+        return self.process.waiting() if self.process else None
 
     async def spawn(self, job, opts):
         await self.stop_process()
@@ -466,7 +545,7 @@ class Session:
                 if not pending.done():
                     pending.set_exception(Disconnected(error))
             self.events.put_nowait({"type": "_exit", "generation": generation, "error": error,
-                                    "complete": process.complete})
+                                    "complete": process.complete, "unfinished": process.unfinished()})
 
     async def handle(self, process, line):
         try:
@@ -592,7 +671,8 @@ class Session:
         if kind == "_exit":
             if event["generation"] != self.generation:
                 return []
-            return self.unstarted(event["error"], event["complete"]) + [{"type": "closed", "error": event["error"]}]
+            return self.unstarted(event["error"], event["complete"]) + [
+                {"type": "closed", "error": event["error"], "unfinished": event.get("unfinished", [])}]
         if kind == "_cancelled":
             return self.cancelled(event["clients"])
         if kind == "system" and event.get("subtype") == "init":
@@ -621,9 +701,8 @@ class Session:
                 elif block.get("type") == "tool_use":
                     self.tools[block.get("id")] = block
         elif kind == "user":
-            content = (event.get("message") or {}).get("content")
-            for block in content if isinstance(content, list) else []:
-                use = self.tools.pop(block.get("tool_use_id"), None) if block.get("type") == "tool_result" else None
+            for block in tool_results(event):
+                use = self.tools.pop(block.get("tool_use_id"), None)
                 if use:
                     result += self.tool_event(turn, use, bool(block.get("is_error")))
         if turn is None:
@@ -681,7 +760,8 @@ class Session:
             status, error = "interrupted", None
         else:
             status = "failed"
-            error = "; ".join(map(str, event.get("errors") or [])) or text or event.get("subtype") or "Claude failed"
+            error = ("; ".join(map(str, event.get("errors") or [])) or text
+                     or str(event.get("terminal_reason") or event.get("subtype") or "Claude failed"))
 
         events = self.started(taken)  # a message its result lists was started on, whatever was said before
         self.unclaimed = []  # Claude's turn is over
@@ -693,7 +773,7 @@ class Session:
             events.append({"type": "opened", "turn": self.turn, "clients": mine})
         # An error that names neither its messages nor another origin ends the open turn: turns run one at a time.
         if self.turn is None or not (mine or (failed and not taken and not event.get("origin"))):
-            if text or (tokens and any(tokens.values())):
+            if failed or text or (tokens and any(tokens.values())):
                 events.append({"type": "own_turn", "total": dict(self.total), "status": status, "text": text or error,
                                "tokens": tokens or store.tokens()})
             return events

@@ -269,6 +269,14 @@ def claude(args):
                 {"type": "tool_result", "tool_use_id": use_id, "is_error": error is not None,
                  "content": output if error is None else error}]}}))
     print(json.dumps(result))
+    if own := os.environ.get("FAKE_CLAUDE_OWN_TURN"):
+        # The result of a turn Claude takes by itself after the answer, for a command it had left in the background.
+        spent.write_text(str(cost + 0.25))
+        result = {"type": "result", "subtype": "success", "is_error": False, "session_id": session,
+                  "origin": {"kind": "task-notification", "runId": "run"}, "total_cost_usd": cost + 0.25,
+                  "usage": {"input_tokens": 1, "output_tokens": 2}, **json.loads(own)}
+        print(json.dumps(result))
+        return 1 if result["is_error"] else 0
     return 0 if outcome == "ok" else 1
 
 
