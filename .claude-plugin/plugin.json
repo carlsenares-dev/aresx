@@ -1,6 +1,6 @@
 {
   "name": "aresx",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Run and steer the other family's agent as a job (Codex from Claude Code, Claude from Codex), and run reviews whose findings the other family checks.",
   "author": {
     "name": "carlsenares"
