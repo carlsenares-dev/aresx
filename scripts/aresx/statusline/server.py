@@ -20,7 +20,7 @@ from .background import CURRENT, STALE, Background
 from .words import clock_text
 
 NAME = "aresx"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 URI = "ui://aresx/statusline"
 STATE_KEY = "com.openai/codex-statusline-state"
 TOOL = {
