@@ -452,6 +452,9 @@ What can still go wrong, and when.
 - A background task that ends in the moment between Claude's last tool result and its answer: Claude takes it in without
   saying so, and the run ends up to 10 seconds later than it could. It ends without a note about that task, because
   Claude usually did take it in. With a `--background-wait` under 10 seconds, that limit comes first and names the task.
+- A run cut off between the turns Claude takes for two background tasks that ended together (`--background-wait 0`, or
+  Claude exits just then): `unfinished` and the report can name only one of the two. A task that ended during a turn
+  you interrupted isn't named either.
 - A repeated result: if Claude Code printed the same result twice (never seen), a repeat that names no message
   would count again as one of Claude's own turns (its tokens twice) or, as an error, end the turn running then as
   failed. A late repeat while a later turn runs and another message is held could let the job end Claude after a
@@ -461,6 +464,9 @@ What can still go wrong, and when.
 - A Claude review agent that leaves a command running that never ends: Claude waits for it, so the agent runs into
   `--timeout` and counts as failed, although it had answered. The review is then incomplete (exit 1). The prompts ask
   agents to leave nothing running.
+- A Claude review agent that answers while a command it started still runs, and whose turn for that command's result
+  then fails: its answer counts, although it may not cover the result. The lines printed during the review and `run.log`
+  in its folder say so, the report doesn't.
 - A Claude finder that gives two lists of findings, one before and one after a command it left running: only the last
   list counts, so a finding that only the first one had is not checked and not in the report. The finder's file in the
   review folder's `outputs` has both.
