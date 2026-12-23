@@ -21,6 +21,11 @@ CODES = {"completed": 0, "failed": 1, "interrupted": 2, "stopped": 2}
 # Token counts per turn. Input includes cached input; output includes reasoning.
 FIELDS = ("input", "cached", "output", "reasoning")
 AGENTS = ("codex", "claude")
+# Seconds past its time that a question still counts as open. The server that asked it ends it within a second, so one
+# that stays open longer has lost its server, and nobody would read an answer.
+QUESTION_GRACE = 5
+# What a question shows to whoever may answer it.
+ASKED = ("number", "text", "time", "expires")
 
 
 class EntryGone(JobError):
@@ -163,6 +168,42 @@ def receipt(path, job, req, success, result):
             message_state(path, job, msg, "failed", result)
 
 
+def open_questions(job):
+    """The questions of the run that wait for an answer now, oldest first. Everything that acts on or shows an open
+    question asks here. Records of jobs that never asked have no list."""
+    run = job["runs"][-1] if job["runs"] else {}
+    if run.get("proposal") or run.get("ended"):
+        return []
+    now = time.time()
+    return [q for q in job.get("questions") or [] if q["state"] == "open" and q["run"] == len(job["runs"])
+            and now <= epoch(q["expires"]) + QUESTION_GRACE]
+
+
+def add_question(path, job, text):
+    """Record a question of the current run. It waits as long as the run's `ask` says."""
+    questions = job.setdefault("questions", [])
+    now = time.time()
+    question = {"number": len(questions) + 1, "run": len(job["runs"]), "time": timestamp(now), "text": text,
+                "expires": timestamp(now + job["runs"][-1]["ask"]), "state": "open", "answer": None, "ended": None,
+                "reason": None}
+    questions.append(question)
+    event(path, job, "question", number=question["number"], text=text)
+    return question
+
+
+def end_question(path, job, question, state, answer=None, reason=None):
+    """Settle a question, unless something else has: the first to do so under the job's lock decides."""
+    if question["state"] == "open":
+        question.update(state=state, answer=answer, ended=stamp(), reason=reason)
+        event(path, job, "question_ended", number=question["number"], state=state, answer=answer)
+
+
+def withdraw_questions(path, job, stopped):
+    """The run is over, so no answer reaches it any more."""
+    for question in job.get("questions") or []:
+        end_question(path, job, question, "withdrawn", reason="The run was stopped" if stopped else "The run ended")
+
+
 def cancel_pending(path, job, reason):
     unknown = []
     run = len(job["runs"])
@@ -281,12 +322,13 @@ def extend_report(path, turn, texts):
     atomic(file, b"\n".join([report] * bool(report) + [f"{text}\n".encode() for text in texts]))
 
 
-def finish_run(job):
+def finish_run(path, job):
     runs = job.get("runs", [])
     if runs and not runs[-1]["ended"]:
         report = run_report(job, runs[-1])
         runs[-1].update(ended=stamp(), state=job["state"], error=job["error"], report=report)
         runs[-1].pop("waiting", None)
+        withdraw_questions(path, job, job["state"] == "stopped")
 
 
 def stop_file(path, job):
@@ -312,7 +354,7 @@ def stopped(path, job):
         detail = cancel_pending(path, job, reason)
         end_active(path, job, "stopped")
         job.update(state="stopped", error=detail or (reason if limit else None), owner=None)
-        finish_run(job)
+        finish_run(path, job)
     event(path, job, "idle", outcome="stopped")
 
 
@@ -321,7 +363,7 @@ def fail(path, job, reason, *, post=True):
     end_active(path, job, "failed", reason)
     event(path, job, "error", error=reason)
     job.update(state="failed", error=reason)
-    finish_run(job)
+    finish_run(path, job)
     if post:
         ledger(path, job)
     save(path, job)
@@ -373,7 +415,7 @@ def finalize(path, job):
         fail(path, job, proposal["error"] or "Supervisor failed", post=False)
     else:
         job.update(state=proposal["state"], error=proposal["error"])
-        finish_run(job)
+        finish_run(path, job)
         event(path, job, "idle", outcome=job["state"])
     save(path, job)
 
@@ -579,7 +621,9 @@ def sum_tokens(turns):
 def summary(job):
     row = {k: job[k] for k in ("label", "agent", "lead", "state", "model", "effort", "sandbox",
                                "started", "last_activity")}
-    row["quiet"] = job["state"] in BUSY and time.time() - epoch(job["last_activity"]) >= 1200
+    row["asks"] = len(open_questions(job))
+    row["quiet"] = (job["state"] in BUSY and not row["asks"]
+                    and time.time() - epoch(job["last_activity"]) >= 1200)
     row["tokens"] = sum_tokens(job["turns"])
     return row
 

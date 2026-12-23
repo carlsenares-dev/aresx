@@ -1,10 +1,10 @@
 {
   "mcpServers": {
     "aresx": {
-      "command": "python3",
-      "args": ["-u", "./scripts/aresx-statusline"],
+      "command": "/bin/sh",
+      "args": ["./scripts/aresx-statusline"],
       "cwd": ".",
-      "env_vars": ["ARESX_JOBS_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN"]
+      "env_vars": ["ARESX_JOBS_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_BIN", "VIRTUAL_ENV"]
     }
   }
 }

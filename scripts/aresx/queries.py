@@ -259,7 +259,7 @@ def usage(by, period, kind="codex", limits_only=False):
 
 
 CLAUDE_FLAGS = ("--input-format", "--output-format", "--verbose", "--session-id", "--resume", "--permission-mode",
-                "--permission-prompts", "--setting-sources", "--strict-mcp-config", "--settings", "--add-dir",
+                "--permission-prompts", "--setting-sources", "--strict-mcp-config", "--mcp-config", "--settings", "--add-dir",
                 "--effort", "--dangerously-skip-permissions", "--name")
 
 

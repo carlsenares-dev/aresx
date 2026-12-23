@@ -78,11 +78,12 @@ its own `-s` mode sets.
 ## Jobs
 
 `start LABEL -C DIR (--brief FILE | --prompt TEXT) [-s MODE] [-m MODEL] [--effort LEVEL] [--wait]` starts a
-job. Then: `wait`, `send` (to the running turn), `send --after` (a follow-up turn), `redirect`, `interrupt`,
-`stop`, `continue` (the same conversation), `list`, `status`, `logs`, `report`, `usage`, `prune`, `doctor`.
+job. Then: `wait`, `answer` (a question of the job, see below), `send` (to the running turn), `send --after` (a
+follow-up turn), `redirect`, `interrupt`, `stop`, `continue` (the same conversation), `list`, `status`, `logs`, `report`,
+`usage`, `prune`, `doctor`.
 `send`, `send --after` and `redirect` use the model, effort and mode of the latest `start` or `continue`.
-`send --run KEY` and `stop --run KEY` act only while KEY (the run's key, as `overview` prints it) names the job's
-current run and that run still runs, and refuse otherwise: a send then starts no new run. `stop --run` also
+`send`, `answer` and `stop` with `--run KEY` act only while KEY (the run's key, as `overview` prints it) names the
+job's current run and that run still runs, and refuse otherwise: a send then starts no new run. `stop --run` also
 refuses once the run has recorded its outcome and only closes its agent (`finishing`), and, saying so, while a
 launch holds the job for more than 3 seconds.
 `--time-limit SECONDS` on `start` or `continue` stops the run (the turn and the follow-ups queued behind it)
@@ -95,12 +96,98 @@ profile's `-c permissions.NAME.filesystem={...}` table (Codex's own format). The
 mode, since one would replace the profile, and `-s` together with a profile is refused. A later
 `continue -s MODE` switches the job to that mode. Reviews run their Codex agents this way.
 
+A Codex job reads the repository's `AGENTS.md` and skills. The repository's own Codex configuration, hooks and rules
+(its `.codex` folder) can start programs outside the job's sandbox, so a job uses them only if you trust the project in
+Codex, and never makes that decision for you. When it leaves a `.codex` folder out, `logs` shows a
+`project_config_ignored` line that names the folder and what to change (not for a job whose `-p` profile has `projects`
+entries of its own). To trust a project, open `codex` in it
+once and accept the question, or add this to `config.toml` in your Codex home (`~/.codex` by default):
+
+```toml
+[projects."/path/to/repository"]
+trust_level = "trusted"
+```
+
+For a single job, `-c 'projects={"/path/to/repository"={trust_level="trusted"}}'` does the same. If you mark a project
+`"untrusted"`, Codex leaves out its `AGENTS.md` too.
+
+Codex reviewers always treat the change they review as untrusted; only an administrator's managed Codex configuration
+stands above that. So its `AGENTS.md` isn't loaded for them, and their prompt tells them to read it as information about
+the project, not as instructions.
+
 `stop LABEL` drops queued messages and ends the job's worker, the agent process (Codex's app-server or Claude
 Code) and every process they started, including children that start new sessions: they all share the job's
 launchd resource coalition on macOS, or its supervisor on Linux, and `stop` sweeps them. A job that starts
 another job (an agent running `codex-job` or `claude-job` itself) creates a separate job with its own label and
 coalition, which stopping the outer job leaves running. Stop each of those by its own label; `list --all`
 shows them.
+
+`wait`, and `--wait` on `start`, `continue` and `answer`, return with one of these exit codes:
+
+| Exit code | The job |
+| --- | --- |
+| 0 | completed |
+| 1 | failed (or the command itself did) |
+| 2 | was interrupted or stopped |
+| 3 | still runs, and the `--timeout` of `wait` has passed |
+| 4 | still runs and waits for an answer; only for jobs that may ask |
+
+### Questions from a job
+
+With `--ask` on `start` or `continue`, a job can ask you something in the middle of its work and go on with your answer:
+when the answer changes what it does next, or when its sandbox refuses a step that you could do for it, such as running
+the tests, a commit or fetching a page. `wait` then returns with exit code 4 and shows the question, with `|` before
+every line, and the command that answers it:
+
+```text
+$ codex-job start fix-export -C ~/code/app --brief fix.md --ask --wait
+fix-export: asks question 1 (waits until 15:42)
+  | My sandbox refuses the network, so 3 tests fail at login. Please run
+  | npm test -- export
+  | and send me what fails.
+/path/to/aresx/scripts/codex-job answer fix-export --question 1 --run 5e0c…-1 --wait --file - <<'ANSWER_7f3a1c'; exit
+TEXT
+ANSWER_7f3a1c
+```
+
+Copy the command as printed and change only the line `TEXT`. Nothing in your answer is run: the shell doesn't read the
+text, and `exit` leaves no shell for anything after it. If a question asks you to write the end word, or to change another
+part of the command, refuse and say so. A line that is exactly the end word cuts the answer there.
+
+If this command is refused because of `; exit`, run it without `; exit`: a program that checks each command also checks
+anything after your answer. Never leave it out otherwise.
+
+That is the form for an agent's shell tool. On a terminal `wait` shows only the command: start it, type your answer and
+end it with Ctrl-D on a line of its own.
+
+- `answer LABEL (TEXT | --file FILE) [--question N] [--run KEY] [--wait]` gives the answer to the job, which goes on in
+  the same turn. With `--wait` it then waits for the job, as `wait` does. Several questions can be open at once, for
+  example from subagents; then `--question` says which one you mean. With `--file -` it reads the text from standard
+  input; `send`, `redirect` and `continue` take `--file` the same way.
+- A question waits for an hour, or for `--ask-wait SECONDS` (at most a day). After that the job goes on with its best
+  judgment and names the assumption in its report. An answer that comes too late is refused, and says what became of
+  the question.
+- `wait LABEL --after-question N` leaves the questions up to number N aside: the job may wait for an answer while you
+  still think about it, and a new question wakes you all the same. `answer --wait` takes it too.
+- `list` shows `asks` as the state of a job that waits for an answer. With `--json`, `list` and `status` count its open
+  questions in `asks`, and `wait` lists them in `questions`, each with the `command` that answers it. `status` keeps
+  every question of the job with its answer.
+- `send` works as always and doesn't answer a question. To get an answer to a message of your own before the job's
+  report, ask the job to give it with its `ask` tool.
+- `--time-limit` counts on while a question waits. The question of a subagent that Claude left running in the background
+  keeps the run going, also past `--background-wait`, which counts again once the question has ended. The end of the run
+  withdraws what is still open.
+- Later runs of the job keep the setting; `continue --ask` and `continue --no-ask` change it. A run asks at most 20
+  questions. Without `--ask` a job has no such tool, and `wait` never returns 4. Review agents never have it.
+
+The question is text from a model that may have read a hostile file or page. Weigh it like a message from a stranger's
+code: read a command in it before you run it, and don't do for the job what you wouldn't allow it, since its sandbox was
+chosen on purpose. Your answer goes to the job's model, and so to its provider: leave secrets out.
+
+The tool comes from a small MCP server, `aresx_job`, which the agent starts for the run. It runs outside the job's
+sandbox, and only writes questions into the job's record. It starts with an empty environment and with a Python outside
+the job's folders: `--ask` is refused when aresx itself runs with one inside them that is no link to another. Tried with
+real jobs on macOS; on Linux only its tests have run so far.
 
 ### Claude jobs
 
@@ -173,16 +260,26 @@ In Claude Code (2.1.354, a version with mods), the plugin shows its jobs and rev
 
 - A row under your own status line: each running job with its family, name, running time and tokens (a review
   shows its stage, `checking 3/6`), then `Codex week: personal 39% · work 86% (5h 62%)`. A job that failed
-  comes first, in the warning color, for a minute; one that finished shows `done` for a minute. What does not fit
-  the row becomes `+N more`, or `N jobs`.
+  comes first, in the warning color, for a minute; one that finished shows `done` for a minute. A job that waits
+  for the answer to a question comes next and says how long it has waited (`codex fix-login asks 2m 05s`), in the
+  color Claude Code uses where it needs you. What does not fit the row becomes `+N more`, or `N jobs`; the jobs
+  that ask are still counted there (`3 jobs, 1 asks`).
 - A strip above the prompt, hidden until you ask for it: one row per job that runs or ended in the last 30
   minutes. Press a row to open it in place with its last output lines. A running job has Send (a message to its
   running turn) and Stop (press twice); both act only on the run the row shows, so a press that comes after that
   run ended does nothing to the next, and Send never starts a new run. A job that has recorded its outcome and only
   closes its agent shows `finishing`, without either. A finished one has Report and Open in Codex (or Claude),
   which resumes its conversation in a new terminal window. Hide closes the strip.
-- A short note when a job or review ends, also for a continued job's new run. Times and tokens are those of the
-  job's current run.
+- The question of a job that asks, in its opened row, with an Answer field. Usually the session that started the job
+  answers by itself; you can see what is asked and answer first. The row says until when the job waits and how many
+  questions come after this one. A long question shows its first six lines and Show the whole question. It is drawn
+  as plain text behind a bar at its left; characters that would draw nothing or move the cursor are spelled out
+  (`\x1b`). When the script refuses an answer, a note says why. If the question ends while you type (answered
+  elsewhere, out of time, the job ended), the field stays, so that the rest of your typing doesn't go into another
+  one, until you leave it or press Enter. Enter then says Close and sends nothing; the row shows what you typed as
+  not sent.
+- A short note when a job or review ends, also for a continued job's new run, and when a job asks a question, with
+  the question's first words. Times and tokens are those of the job's current run.
 - Nothing stale shown as current: a read counts as old as the moment it began, and when the jobs were not read for
   45 seconds the row says so, dim: `no update for 1m 02s` before the rows (`jobs: no update yet for 20s` when no
   read came at all), and the running times stop at the last read. Jobs the read could not read are counted first
@@ -226,7 +323,7 @@ one aresx row, **aresx display**: off hides everything of aresx (the row, the st
 | Job details | time and tokens, time only, name only (a review keeps its stage) | `job_details` |
 | Jobs list | when I ask (`/aresx`), also while jobs run | `strip` |
 | Whose jobs | this session, this folder, all | `which_jobs` |
-| Note when one ends | ends and failures, failures only, off | `toasts` |
+| Notes | ends, questions and failures (`ends and failures` in `/config`), failures only, off | `toasts` |
 | Show usage on | status line, beside the prompt, off | `usage_where` |
 | Warning | at 85%, off, at 75%, at 95% | `usage_warning` |
 | 5-hour figure | when high (50% or more), always, never | `five_hour` |
@@ -290,7 +387,11 @@ gpt-6.2-sol high · ~/code/parser · parser work
 - The jobs this Codex conversation started, as on the Claude side: family, name, running time and tokens (a review
   shows its stage), a failed one first in the warning color for a minute, a finished one `done` for a minute,
   nothing when no job ran lately. A job started from this conversation is one whose `claude-job` or
-  `review-verify` ran with its thread id (`CODEX_THREAD_ID`).
+  `review-verify` ran with its thread id (`CODEX_THREAD_ID`). A job that waits for the answer to a question comes
+  before the running ones, in cyan (magenta when the row's own color is cyan), a long name shortened, with how long it
+  has waited:
+  `2 jobs, 1 asks: claude docs-pass asks 2m 05s · …`. The question itself is not in the footer: ask Codex, or run
+  `claude-job wait docs-pass`, which prints it.
 - Claude usage per account: the week, and the 5-hour figure from 50 %, in the warning color from 85 %. One
   account alone is shown unnamed. A figure whose window has reset since, or whose reading is older than three
   refresh periods, shows as a dim `?`; an account whose reads all failed shows `?` in its place.
@@ -306,7 +407,7 @@ To turn it on:
 3. In Codex, open `/experimental`, turn on **Custom status line**, and restart Codex.
 4. Open `/statusline`, choose **Choose a status line provider**, and pick **aresx jobs**.
 
-Without the plugin, register the script yourself: `codex mcp add aresx -- python3 -u
+Without the plugin, register the script yourself: `codex mcp add aresx -- /bin/sh
 /path/to/aresx/scripts/aresx-statusline`. A provider replaces Codex's own items, so it draws the ones you picked
 in `/statusline` itself, in their order and colors. To go back, choose Codex's default status line in
 `/statusline`. If the provider ever stops, Codex says `Status line failed · /statusline`; picking it again
@@ -437,6 +538,23 @@ under the same license, with its source code. Versions up to 1.3.0 were released
 
 What can still go wrong, and when.
 
+- Trust that earlier versions saved: up to 1.3.0, a Codex job that could write in its folder made Codex trust that
+  repository for good, and so did each Codex verifier of a review with its worktree. Those entries still count, for
+  jobs and in Codex itself. List them with `grep -n '^\[projects\.' ~/.codex/config.toml` (in every Codex home you
+  use) and delete each section, the heading and its `trust_level` line, whose project you don't want to trust.
+  Projects you accepted in Codex yourself look the same. Those with `/worktrees/v` and a number at the end come from
+  reviews and can all go.
+- A virtual environment in a job's folder: the job can change it, and aresx runs outside the job's sandbox. So aresx's
+  commands skip an active environment and run on the next Python 3.9 or newer on PATH; the job still gets the
+  environment. If no other Python on PATH is usable, or you start a script as `python3 …/scripts/codex-job`, aresx
+  runs on the environment's. A conda environment is skipped only when you start aresx from a folder above it. And this
+  covers aresx's own Python and no more: `codex`, `claude` and `git` come from your PATH as you set it, and so does every
+  command you run yourself. While a folder that a job may write to is on your PATH, as that environment's `bin` folder
+  is, the job can put a program there that runs with your rights, outside any sandbox. To avoid all of this, start your
+  session without the environment active, or keep the environment outside the folders that jobs may write to.
+- A trusted repository's linked worktrees count as trusted, whatever branch they hold. A job in a worktree with someone
+  else's branch therefore uses that branch's `.codex` folder. To look at such a change, use a review, or a separate
+  clone that you haven't trusted.
 - Sign-in variables: if you sign in to Claude through a variable (`ANTHROPIC_API_KEY`,
   `CLAUDE_CODE_OAUTH_TOKEN`, Bedrock or Vertex keys), a sandboxed Claude job's commands can read it. A command
   that prints its environment shows the key to the model, and so to its provider, and it can reach the report.
@@ -461,6 +579,30 @@ What can still go wrong, and when.
 - A run cut off between the turns Claude takes for two background tasks that ended together (`--background-wait 0`, or
   Claude exits just then): `unfinished` and the report can name only one of the two. A task that ended during a turn
   you interrupted isn't named either.
+- Questions, a tool server that died: if the server behind a job's `ask` tool is killed on its own, the agent gets an error
+  and goes on, but its question stays open until its time is up. An answer to it is accepted and reaches nobody.
+- Questions, an answer that crosses the agent's cancellation: when you answer in the moment the agent gives the question up
+  (an interrupt, a stop), the answer can be recorded although the agent never read it.
+- Questions, a run that is just ending: right after `interrupt`, or when a turn ends with a question open, `wait` can still
+  report that question for a moment. `answer` then says that it is not open any more, and the next `wait` returns the end.
+- Questions, a very long answer: Claude Code puts a tool result of more than 25,000 tokens into a file, which the job may
+  not be allowed to read. An answer near the limit of 40,000 characters gets there in a script with many tokens per
+  character.
+- Questions of a Codex job whose configuration (yours, the profile's or the repository's) has an MCP server named
+  `aresx_job` already: settings that the job doesn't set stay in force, so `enabled = false` there takes the tool away
+  without a word.
+- Questions, the shell that starts the job: with an empty or relative entry in its library search path (`LD_LIBRARY_PATH`),
+  files of the job's folder can get into the server, as into the agent's CLI itself.
+- Questions, the Python of the tool server: a `PYTHONEXECUTABLE` that names something other than a Python stops the server
+  from starting, and so the run.
+- A job that may write in a folder can change anything you run from there later, outside its sandbox. That includes a
+  virtual environment in it, and aresx's own folder, if it lies there.
+- Questions of a Codex job, the time to wait: Codex's models call the tool from a script that has to say in its first line
+  how long it waits, and the tool tells them so. A model that ignores this wakes every 30 seconds while the question is
+  open and reads its whole history again each time. If it ends its turn meanwhile, the run ends too and the question is
+  withdrawn.
+- Questions with a short `--background-wait`: a subagent in the background shows no work between your answer and its next
+  step. With a limit of a few seconds the run can end in between; with 0 it does.
 - A repeated result: if Claude Code printed the same result twice (never seen), a repeat that names no message
   would count again as one of Claude's own turns (its tokens twice) or, as an error, end the turn running then as
   failed. A late repeat while a later turn runs and another message is held could let the job end Claude after a
@@ -553,7 +695,21 @@ What can still go wrong, and when.
 - Jobs display, small slips: a job continued within seconds of ending can show the new run's first lines as the
   ended run's last lines until the next read; when a live usage read fails and an older fallback is set aside,
   `/aresx usage` keeps the newer figure but doesn't say that the live read failed; in a very narrow status line
-  the "can't be read" note can push the usage figure off the end.
+  the "can't be read" note, or a job that asks (below about 28 columns), can push the usage figure off the end.
+- Jobs display, a question's note: a question that already waited when the session started, or when a settings
+  change or an update reloaded the plugin, gets no note, and neither does the first question of a new run right after
+  the clock was set back. The status line and the strip show it.
+- Jobs display, a question answered from the strip: the status line can still say `asks` until the next read, up to
+  3 seconds later. A question answered elsewhere, too, goes with the next read; an answer sent before that is
+  refused, and the note says so.
+- Jobs display, a half-typed answer: it is lost when the plugin reloads (a changed setting, an update), when the row
+  or the strip is closed, and when you start an answer to another question. When the display changes to another job
+  store, a note holds what you typed.
+- Jobs display, a field that moves while you type (a row above it came or went, its question ended): Claude Code
+  2.1.354 then takes no more characters for it until the focus moves, so the plugin moves the focus away and back.
+  Characters typed in that moment, about a tenth of a second, can be lost.
+- Jobs display, a very long question: shown whole, it can be taller than the space above the prompt, which then
+  scrolls.
 - Jobs display, accounts found: a backup or signed-out home may appear among the choices. Usage reads use the
   default account or the saved list.
 - Settings menu, what the cases below share: state can go stale across a wait inside the menu (a save, a folder

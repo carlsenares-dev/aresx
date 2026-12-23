@@ -10,6 +10,8 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,7 +19,7 @@ import tempfile
 import time
 import uuid
 
-from . import claude, codex, overview, private, processes, protocol, queries, store, terminal, worker
+from . import ask, claude, codex, overview, private, processes, protocol, queries, store, terminal, worker
 from .processes import JobError
 
 AGENTS = {"codex": codex, "claude": claude}
@@ -31,6 +33,11 @@ WAIT_ACK_TIMEOUT = 5  # With --wait, hand off to the run waiter after this windo
 STOP_LOCK_TIMEOUT = 3
 # The states in which a run can still be stopped: "finishing" has sealed its outcome, which a stop must not replace.
 STOPPABLE = ("starting", "running")
+ASK_WAIT = 3600  # seconds a question waits for its answer, unless --ask-wait says otherwise
+ASK_WAIT_LIMIT = 86_400
+ANSWER_LIMIT = 40_000  # characters. Claude Code moves a tool result over 50,000 into a file the job may not read.
+WAITING_CODE = 4  # what `wait` returns while the job waits for an answer
+CTRL_D = "Ctrl-D on a line of its own"
 
 
 def arguments(argv, kind="codex"):
@@ -44,6 +51,11 @@ def arguments(argv, kind="codex"):
         if label:
             c.add_argument("label")
         return c
+
+    def message(c):
+        # A shell changes an argument that has quotes, backticks or dollar signs in it. A file reaches the job as it is.
+        c.add_argument("text", nargs="?")
+        c.add_argument("--file", metavar="FILE", help="read the text from FILE, or from standard input if FILE is -")
 
     def turn(c, first=False):
         default = agent.model_from_env() if first else None
@@ -59,6 +71,15 @@ def arguments(argv, kind="codex"):
                            "the last turn, the last task that started or ended, or a subagent's last step (default "
                            "%(default)s, 0: end at once)")
         c.add_argument("--wait", action="store_true", help="wait for the turn and queued follow-ups")
+        asking = c.add_mutually_exclusive_group()
+        asking.add_argument("--ask", action="store_true",
+                            help="give the job a tool that puts a question to you and waits for `answer`; `wait` then "
+                            f"returns with exit code {WAITING_CODE} while a question is open")
+        if not first:
+            asking.add_argument("--no-ask", action="store_true", help="take that tool away (default: as in the last run)")
+        c.add_argument("--ask-wait", type=float, metavar="SECONDS",
+                       help=f"with --ask: how long a question waits for its answer (default {ASK_WAIT}, at most "
+                       f"{ASK_WAIT_LIMIT})")
 
     start = command("start", "Start a job from a brief, prompt or standard input.")
     turn(start, True)
@@ -78,21 +99,28 @@ def arguments(argv, kind="codex"):
         start.set_defaults(config=[], profile=None, ask_for_approval="never")
 
     send = command("send", "Steer the active turn or start a turn on an idle job.")
-    send.add_argument("text", nargs="?")
-    send.add_argument("--file", type=Path)
+    message(send)
     send.add_argument("--after", action="store_true", help="queue a separate turn")
-    command("redirect", "Interrupt, then start a turn with new instructions.").add_argument("text")
+    reply = command("answer", "Answer a question of the running job.")
+    message(reply)
+    reply.add_argument("--question", type=int, metavar="N", help="which one, when several are open")
+    reply.add_argument("--wait", action="store_true", help="then wait for the job, as `wait` does")
+    message(command("redirect", "Interrupt, then start a turn with new instructions."))
     command("interrupt", "Interrupt the current turn.")
     stop = command("stop", "Stop the worker and its descendants, and drop queued messages.")
-    for c in (send, stop):
-        # A display acts on the run it shows: a run that ended since is left alone, and send starts none.
+    for c in (send, reply, stop):
+        # Whoever acts on what a display or `wait` has shown means that run. One that ended since is left alone, send
+        # starts none, and an answer doesn't reach another job that has the label by now.
         c.add_argument("--run", metavar="KEY", help="act only while KEY (a run's key, as overview prints it) "
                        "names the job's current run and that run is still running")
     cont = command("continue", "Reopen an idle or stopped job.")
-    cont.add_argument("text", nargs="?", default="Continue the work.")
+    message(cont)
     turn(cont)
-    wait = command("wait", "Wait for the current turn and queued follow-ups.")
+    wait = command("wait", "Wait for the current turn and queued follow-ups, or for a question of the job.")
     wait.add_argument("--timeout", type=float, metavar="SECONDS")
+    for c in (wait, reply):
+        c.add_argument("--after-question", type=int, default=0, metavar="N",
+                       help="go on waiting while only questions up to number N are open")
     listing = command("list", "List this lead's jobs.", False)
     scope = listing.add_mutually_exclusive_group()
     scope.add_argument("--all", action="store_true")
@@ -160,9 +188,35 @@ def background_wait(args):
     return wait
 
 
-def prepare_run(job, limit=None, background=None):
+def ask_wait(args):
+    """How long a question of the run may wait: 0 for a run without the tool, None to leave it as in the last run."""
+    seconds = getattr(args, "ask_wait", None)
+    if seconds is None:
+        seconds = ASK_WAIT
+    elif not args.ask:
+        raise JobError("Use --ask-wait together with --ask")
+    elif not 0 < seconds <= ASK_WAIT_LIMIT:  # also refuses NaN
+        raise JobError(f"--ask-wait must be a number of seconds above 0 and at most {ASK_WAIT_LIMIT}")
+    if getattr(args, "ask", False):
+        return seconds
+    return 0 if getattr(args, "no_ask", False) else None
+
+
+def next_ask(job, asking):
+    """The `ask` setting of the job's next run; None keeps the last run's. Refuses when its server can't be started safely."""
+    if asking is None and job["runs"]:
+        asking = job["runs"][-1].get("ask")
+    if asking:
+        ask.interpreter(job)
+    return asking
+
+
+def prepare_run(job, limit=None, background=None, asking=None):
+    asking = next_ask(job, asking)
     job.update(state="starting", error=None, owner=None, guardian=None)
     job["runs"].append({"started": store.stamp(), "ended": None})
+    if asking:
+        job["runs"][-1]["ask"] = asking
     if limit is not None:
         job["runs"][-1]["deadline"] = time.time() + limit  # the supervisor stops the run then
     if background is not None:
@@ -193,7 +247,7 @@ def start(args, kind="codex"):
     processes.eligible()
     path = store.directory(args.label)
     AGENTS[kind].check_options(args.model, args.effort)
-    limit, background = time_limit(args), background_wait(args)
+    limit, background, asking = time_limit(args), background_wait(args), ask_wait(args)
     if args.ask_for_approval != "never":
         raise JobError("Jobs support only approval policy never")
     for pair in args.config:
@@ -232,7 +286,7 @@ def start(args, kind="codex"):
             if args.brief:
                 store.atomic(staging / "brief.md", raw)
             req = store.request(staging, job, "start", text)
-            prepare_run(job, limit, background)
+            prepare_run(job, limit, background, asking)
             store.save(staging, job)
             try:
                 staging.rename(path)
@@ -257,22 +311,33 @@ def command_lock(path, deadline):
         raise JobError("Job is busy. Command was not recorded.") from None
 
 
+def message_text(args):
+    """The text of a message or an answer, from the command line, --file or standard input."""
+    if args.action == "continue" and args.file is None and args.text is None:
+        return "Continue the work."
+    if (args.file is None) == (args.text is None):
+        raise JobError("Supply text or --file FILE")
+    if args.file is None:
+        text = args.text
+    elif args.file == "-":
+        if sys.stdin.isatty():
+            print(f"Type the text and end it with {CTRL_D}.", file=sys.stderr)
+        text = sys.stdin.buffer.read().decode("utf-8")  # whatever encoding the locale names
+    else:
+        text = Path(args.file).read_text(encoding="utf-8")
+    return check_text(text)
+
+
 def submit(args):
     path = store.directory(args.label)
     action = args.action
     if action == "stop":
         return stop_job(path, args.run)
-    text = getattr(args, "text", None)
+    text = message_text(args) if action != "interrupt" else None
     opts = {k: getattr(args, k) for k in ("model", "effort", "sandbox") if getattr(args, k, None)}
-    if action == "send":
-        if (args.file is None) == (text is None):
-            raise JobError("Supply text or --file FILE")
-        text = args.file.read_text(encoding="utf-8") if args.file is not None else text
-        if args.after:
-            action = "after"
-    if text is not None:
-        check_text(text)
-    limit, background = time_limit(args), background_wait(args)
+    if action == "send" and args.after:
+        action = "after"
+    limit, background, asking = time_limit(args), background_wait(args), ask_wait(args)
     original = store.read(path)
     wait = getattr(args, "wait", False)
     if wait:
@@ -305,6 +370,7 @@ def submit(args):
                 raise JobError(job["error"] or "cleanup unverified")
             if not busy and action != "interrupt" and (action == "continue" or job["state"] != "stopped"):
                 processes.eligible()
+                next_ask(job, asking)
             if time.monotonic() >= deadline:
                 raise JobError("Control deadline expired. Command was not recorded.")
             req = store.request(path, job, action, text, opts)
@@ -320,7 +386,7 @@ def submit(args):
                 store.save(path, job)
                 raise JobError(problem)
             if not busy:
-                prepare_run(job, limit, background)
+                prepare_run(job, limit, background, asking)
             store.save(path, job)
             if not busy:
                 begin(path, job, deadline)
@@ -340,7 +406,7 @@ def acknowledge(path, job_id, number, wait, timeout):
             raise JobError(req["result"])
         if req["state"] == "accepted":
             if not wait:
-                terminal.print_line(f"{path.name}: {req['result']}", flush=True)
+                terminal.print_line(f"{path.name}: {req['result']}{unanswered(job, req)}", flush=True)
                 return 0
             return wait_for(path, None, False, req.get("run"), job_id)
         if time.monotonic() >= end:
@@ -348,6 +414,93 @@ def acknowledge(path, job_id, number, wait, timeout):
                 return wait_for(path, None, False, req.get("run"), job_id)
             raise JobError(f"{path.name}: request {number} is still pending. Check status.")
         time.sleep(.04)
+
+
+def unanswered(job, req):
+    """What the confirmation of a message adds while the job waits for an answer: the sender may have meant to give it."""
+    numbers = [str(q["number"]) for q in store.open_questions(job)] if req["action"] in ("send", "after") else []
+    if not numbers:
+        return ""
+    if len(numbers) == 1:
+        return f". Question {numbers[0]} is still open; `answer` answers it, this message doesn't."
+    return f". Questions {', '.join(numbers)} are still open; `answer` answers them, this message doesn't."
+
+
+def answer_call(path, job, question):
+    """The command that answers this question with the text it reads from standard input."""
+    script = Path(__file__).resolve().parents[1] / f"{job['agent']}-job"
+    return (f"{shlex.quote(str(script))} answer {path.name} --question {question['number']} --run {store.run_key(job)} "
+            "--wait --file -")
+
+
+def answer_command(path, job, question):
+    """The same for a shell, with the answer in place of TEXT.
+
+    An answer often names a command, as its question does, and in an argument the shell could run that. So the text goes in
+    as standard input. The word that ends it is new each time, but the session knows it, and a question can ask for it in
+    a line of the answer and for a command in the next. So the shell ends with the first line, keeping the exit code, and
+    never reads what follows the text."""
+    end = f"ANSWER_{secrets.token_hex(3)}"
+    return f"{answer_call(path, job, question)} <<'{end}'; exit\nTEXT\n{end}"
+
+
+def print_question(path, job, question):
+    until = time.strftime("%H:%M", time.localtime(store.epoch(question["expires"])))
+    terminal.print_line(f"{path.name}: asks question {question['number']} (waits until {until})")
+    print(terminal.quote(question["text"], sys.stdout))
+    if sys.stdout.isatty():
+        # `exit` would close a person's shell, and without it the shell would run what follows the text.
+        command = f"{answer_call(path, job, question)}\nStart this, type your answer and end it with {CTRL_D}."
+    else:
+        command = answer_command(path, job, question)
+    print(terminal.escape(command, multiline=True), flush=True)
+
+
+def not_open(path, job, number):
+    """Why there is nothing to answer: what became of question `number`, or of the last one."""
+    questions = job.get("questions") or []
+    if not questions:
+        return f"{path.name} has asked no question"
+    if number is not None and not 0 < number <= len(questions):
+        return f"{path.name} has asked no question {number}"
+    question = questions[(number or len(questions)) - 1]
+    fate = {"answered": "was answered before", "expired": "got no answer in time, so the job went on without one",
+            "withdrawn": f"was withdrawn ({question['reason']})"}
+    return (f"Question {question['number']} of {path.name} is not open any more: it "
+            + fate.get(question["state"], "has waited too long, or the run is over"))
+
+
+def answer(args):
+    """Settle an open question. The call that asked it returns the text to the job."""
+    path = store.directory(args.label)
+    if args.after_question and not args.wait:
+        raise JobError("--after-question goes with --wait")
+    text = message_text(args)
+    if len(text) > ANSWER_LIMIT:
+        raise JobError(f"An answer may have up to {ANSWER_LIMIT:,} characters, and this one has {len(text):,}")
+    original = store.read(path)
+    store.recover_lost_guardian(path, original)
+    with command_lock(path, time.monotonic() + CONTROL_ACK_TIMEOUT):
+        job = store.read(path)
+        same_job(job, original["id"])
+        store.recover(path, job)
+        if args.run is not None and not store.is_current_run(job, args.run):
+            raise JobError(f"The run that asked this question is over: {args.run} is not the current run of {path.name}. "
+                           "This answer was not recorded.")
+        asked = [] if store.stopping(path, job) else store.open_questions(job)
+        named = [q for q in asked if args.question in (None, q["number"])]
+        if not named:
+            raise JobError(f"{not_open(path, job, args.question)}. This answer was not recorded; `send` still reaches a "
+                           "running job.")
+        if len(named) > 1:
+            raise JobError("\n".join([f"{path.name} has several open questions. Name one with --question:",
+                                      *(f"question {q['number']}\n{terminal.quote(q['text'], sys.stderr)}"
+                                        for q in named)]))
+        [question] = named
+        store.end_question(path, job, question, "answered", text)
+        store.save(path, job)
+    terminal.print_line(f"{path.name}: Question {question['number']} answered", flush=True)
+    return wait_for(path, None, False, question["run"], job["id"], args.after_question) if args.wait else 0
 
 
 def mark_run_stopped(path, run):
@@ -425,7 +578,7 @@ def same_job(job, job_id):
         raise JobError("The original job was retired")
 
 
-def wait_for(path, timeout, as_json, run=None, job_id=None):
+def wait_for(path, timeout, as_json, run=None, job_id=None, after_question=0):
     if timeout is not None and (timeout < 0 or not math.isfinite(timeout)):
         raise JobError("Timeout must be a finite, nonnegative number")
     end = time.monotonic() + timeout if timeout is not None else None
@@ -450,14 +603,24 @@ def wait_for(path, timeout, as_json, run=None, job_id=None):
         state = batch.get("state", job["state"])
         pending = contended or state in store.BUSY
         remaining = None if end is None else end - time.monotonic()
-        if not pending or (remaining is not None and remaining <= 0):
-            code = 3 if pending else store.CODES[state]
+        asked = store.open_questions(job) if pending and run == len(job["runs"]) else []
+        if not any(q["number"] > after_question for q in asked) or store.stopping(path, job):
+            asked = []
+        if not pending or asked or (remaining is not None and remaining <= 0):
+            if asked:
+                state, code = "running", WAITING_CODE
+            else:
+                code = 3 if pending else store.CODES[state]
             report = store.run_report(job, batch)
             error = batch.get("error", job["error"])
             unfinished = batch.get("unfinished", [])
             if as_json:
+                questions = [dict({k: q[k] for k in store.ASKED}, command=answer_command(path, job, q)) for q in asked]
                 emit(dict(label=path.name, state=state, exit_code=code, report=report, error=error,
-                          unfinished=unfinished))
+                          unfinished=unfinished, questions=questions))
+            elif asked:
+                for question in asked:
+                    print_question(path, job, question)
             else:
                 left = ""
                 if unfinished and not pending:
@@ -552,6 +715,8 @@ def dispatch(args, kind="codex"):
         return start(args, kind)
     if action in ("send", "continue", "redirect", "stop", "interrupt"):
         return submit(args)
+    if action == "answer":
+        return answer(args)
     if action == "doctor":
         if args.live:
             processes.eligible()
@@ -576,6 +741,7 @@ def dispatch(args, kind="codex"):
         else:
             print("LABEL AGENT LEAD STATE MODEL EFFORT SANDBOX STARTED LAST_ACTIVITY TOKENS")
             for r in result:
+                r["state"] = "asks" if r["asks"] else r["state"]
                 print(*(r[k] or "-" for k in ("label", "agent", "lead", "state", "model", "effort", "sandbox",
                                                "started", "last_activity")),
                       r["tokens"]["input"] + r["tokens"]["output"], "quiet" if r["quiet"] else "")
@@ -626,12 +792,12 @@ def dispatch(args, kind="codex"):
     else:
         path = store.directory(args.label)
         if action == "wait":
-            return wait_for(path, args.timeout, args.json)
+            return wait_for(path, args.timeout, args.json, after_question=args.after_question)
         if action == "logs":
             logs(path, args)
         elif action == "status":
             job = store.snapshot(path)
-            emit(job, indent=None if args.json else 2)
+            emit(dict(job, asks=len(store.open_questions(job))), indent=None if args.json else 2)
         elif action == "report":
             turns = store.snapshot(path)["turns"]
             ended = [t for t in turns if t["report"] and (args.turn is None or t["number"] == args.turn)]
@@ -658,6 +824,9 @@ def internal(argv):
         if argv[:1] == ["_guard"]:
             processes.guard(Path(argv[1]), argv[2], int(argv[3]), float(argv[4]))
             return 0
+        if argv[:1] == ["_ask"]:
+            ask.serve(Path(argv[1]), argv[2])
+            return 0
         if argv[:1] == ["_supervise"]:
             # The launchd bootstrap does not inherit the terminal's mask. The launcher passes it through the
             # same private channel as the agent environment. Remove it before starting the agent.
@@ -673,6 +842,9 @@ def internal(argv):
 
 
 def main(kind="codex"):
+    if sys.stdout:  # None when the caller closed it
+        # A character that the terminal's encoding lacks prints escaped. An error would hide the text and the exit code.
+        sys.stdout.reconfigure(errors="backslashreplace")
     try:
         return dispatch(arguments(sys.argv[1:], kind), kind)
     except (JobError, ValueError, OSError, subprocess.SubprocessError) as error:

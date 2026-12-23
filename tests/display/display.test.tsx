@@ -116,6 +116,9 @@ type World = {
   /** A job's log, as read at the launch of each log read, and how long a log read takes. */
   log?: string
   logMs?: number
+  /** An `answer` command is refused with this line, and ends only once this is settled. */
+  answerFails?: string
+  answerArrives?: Promise<unknown>
 }
 
 type Seen = {
@@ -131,6 +134,8 @@ type Seen = {
   closes: string[]
   questions: string[][]
   configSets: { key: string; value: unknown }[]
+  /** The elements the plugin moved the focus to. */
+  moves: (string | undefined)[]
 }
 
 const LOG = [
@@ -168,7 +173,7 @@ function memoryStore(on: On, world: World): void {
 
 /** The engine beneath the plugin: the scripts it runs, the session, commands, toasts, store, clock, environment. */
 async function start($: Engine, on: On, world: World): Promise<{ clock: MockClock; seen: Seen }> {
-  const seen: Seen = { ran: [], envs: [], toasts: [], specs: [], place: { id: 'session-1', cwd: '/work' }, opens: [], closes: [], questions: [], configSets: [] }
+  const seen: Seen = { ran: [], envs: [], toasts: [], specs: [], place: { id: 'session-1', cwd: '/work' }, opens: [], closes: [], questions: [], configSets: [], moves: [] }
   const clock = mock.clock(on, { now: T0 })
   on('process.run', async (_, e) => {
     seen.ran.push([...e.argv])
@@ -192,6 +197,9 @@ async function start($: Engine, on: On, world: World): Promise<{ clock: MockCloc
       // The log as it stands when the read starts, however long the read takes.
       stdout = world.log ?? LOG
       if (world.logMs) await clock.sleep(world.logMs)
+    } else if (argv.includes('answer')) {
+      await world.answerArrives
+      stderr = world.answerFails ?? ''
     }
     const exitCode = stderr ? 1 : 0
     return { value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } }
@@ -211,6 +219,10 @@ async function start($: Engine, on: On, world: World): Promise<{ clock: MockCloc
     return { value: undefined }
   })
   on('ui.copy', () => ({ value: { isCopied: true } }))
+  on('ui.focus', { plugin: '*' }, (_, e) => {
+    if (e.origin.kind === 'plugin') seen.moves.push(e.element)
+    return {}
+  })
   on('command.list', () => ({ value: world.commands.map(c => ({ ...c })) }))
   on('session.start', (_, e) => {
     world.commands.push(...(world.registersAtStart ?? []))
@@ -295,6 +307,7 @@ const strip = {
   plugin: 'aresx',
   surface: 'terminal',
   component: 'AbovePrompt',
+  requestId: 'band',
   props: {
     hasSurvey: false,
     isCollapsed: false,
@@ -510,7 +523,7 @@ test('/aresx settings opens a menu in the whole window: each setting a row with 
     job_details: 'time and tokens',
     strip: 'when I ask (/aresx)',
     which_jobs: 'this session',
-    toasts: 'ends and failures',
+    toasts: 'ends, questions and failures',
     usage_where: 'status line',
     usage_warning: 'at 85%',
     five_hour: 'when high (50%+)',
@@ -956,26 +969,26 @@ const FULL_WINDOW = `
                          │ aresx settings                                                    │
                          │                                                                   │
                          │ JOBS                                                              │
-                         │   aresx display       on                                          │
-                         │   Show jobs on        status line                                 │
-                         │   Job details         time and tokens                             │
-                         │   Jobs list           when I ask (/aresx)                         │
-                         │   Whose jobs          this session                                │
-                         │   Note when one ends  ends and failures                           │
+                         │   aresx display  on                                               │
+                         │   Show jobs on   status line                                      │
+                         │   Job details    time and tokens                                  │
+                         │   Jobs list      when I ask (/aresx)                              │
+                         │   Whose jobs     this session                                     │
+                         │   Notes          ends, questions and failures                     │
                          │                                                                   │
                          │ CODEX USAGE                                                       │
-                         │   Show usage on       status line                                 │
-                         │ ❯ Warning             at 75%                                      │
-                         │   5-hour figure       when high (50%+)                            │
+                         │   Show usage on  status line                                      │
+                         │ ❯ Warning        at 75%                                           │
+                         │   5-hour figure  when high (50%+)                                 │
                          │   Accounts                                                        │
-                         │   [x] main            ~/.codex  week 39%                          │
-                         │   [ ] work            ~/.codex-work                               │
+                         │   [x] main       ~/.codex  week 39%                               │
+                         │   [ ] work       ~/.codex-work                                    │
                          │   Add a folder…                                                   │
                          │   Look again                                                      │
                          │                                                                   │
                          │ LOOK                                                              │
-                         │   Color               normal                                      │
-                         │   Open in             this terminal (copies the command)          │
+                         │   Color          normal                                           │
+                         │   Open in        this terminal (copies the command)               │
                          │                                                                   │
                          │ Saved: Warning at 75%.                                            │
                          ╰───────────────────────────────────────────────────────────────────╯
@@ -984,26 +997,26 @@ const INLINE_SEAT = `
  aresx settings
 
  JOBS
-   aresx display       on
-   Show jobs on        status line
-   Job details         time and tokens
-   Jobs list           when I ask (/aresx)
-   Whose jobs          this session
-   Note when one ends  ends and failures
+   aresx display  on
+   Show jobs on   status line
+   Job details    time and tokens
+   Jobs list      when I ask (/aresx)
+   Whose jobs     this session
+   Notes          ends, questions and failures
 
  CODEX USAGE
-   Show usage on       status line
-   Warning             at 75%
-   5-hour figure       when high (50%+)
+   Show usage on  status line
+   Warning        at 75%
+   5-hour figure  when high (50%+)
    Accounts
-   [x] main            ~/.codex  week 39%
-   [ ] work            ~/.codex-work
+   [x] main       ~/.codex  week 39%
+   [ ] work       ~/.codex-work
  ❯ Add a folder…
    Look again
 
  LOOK
-   Color               normal
-   Open in             this terminal (copies the command)
+   Color          normal
+   Open in        this terminal (copies the command)
 
  Not added: ~/.codex-old is no Codex home (no auth.json or
  config.toml).
@@ -1351,7 +1364,7 @@ test('"while jobs run": the strip shows by itself, Hide holds until a new job st
   await ui.unmount()
 })
 
-const OWN_SOURCE = '3:/home/test/.local/state/aresx-jobs'
+const OWN_SOURCE = '4:/home/test/.local/state/aresx-jobs'
 const OWN_FEED_KEY = `feed:${OWN_SOURCE}`
 
 // What another session left in the shared store: a read of `rows` from `source`, launched at `readAt`.
@@ -1369,6 +1382,7 @@ function shownRow(name: string, over: Json = {}): Json {
     outcome: 'running',
     word: 'running',
     canAct: true,
+    asks: null,
     model: 'gpt-test',
     run: `${name}-1`,
     startedMs: T0 - 60_000,
@@ -1388,14 +1402,14 @@ function shownRow(name: string, over: Json = {}): Json {
 
 test('reads are shared per job store: another store\'s jobs never show, and every script runs on this one', async ($, on) => {
   // Another session of the same Claude configuration, on another job store, has just read its jobs.
-  const elsewhere = storedFeed([shownRow('elsewhere')], T0, true, '3:/stores/other')
+  const elsewhere = storedFeed([shownRow('elsewhere')], T0, true, '4:/stores/other')
   const { seen } = await start($, on, {
     jobs: RUNNING,
     reviews: [],
     usage: {},
     commands: [],
     env: { ARESX_JOBS_DIR: '~/stores//mine/' },
-    store: { feed: elsewhere, 'feed:2:/home/test/stores/mine': elsewhere, 'feed:3:/stores/other': elsewhere },
+    store: { feed: elsewhere, 'feed:3:/home/test/stores/mine': elsewhere, 'feed:4:/stores/other': elsewhere },
   })
   expect((await ourLine($, 160)).text).toBe('codex fix-login 4m 10s 37k')
   await run($, 'jobs fix-login')
@@ -1798,6 +1812,418 @@ test('a finishing job (its outcome sealed, its agent closing) offers neither Sen
 })
 
 // One test per fix below, each failing on the code before it.
+
+/** A question as `overview` names it: open for 125 seconds at the first read, an hour long. */
+const asks = (over: Json = {}): Json => ({
+  number: 2,
+  text: 'Two tests fail. Fix both, or only the login one?',
+  time: iso(T0 - 122_500),
+  expires: iso(T0 + 3_477_500),
+  count: 1,
+  ...over,
+})
+const ANSWER = 'answer-job:fix-login@fix-login-1#2'
+const besidePrompt = (maxColumns: number) =>
+  ({
+    plugin: 'aresx',
+    surface: 'terminal',
+    component: 'BesidePrompt',
+    props: { maxColumns, floatRows: 1, floatColumns: maxColumns, isWorking: false, view: {} },
+  }) as const
+
+test('a job that asks says so on the status line, after a failed job and before the ones that run', async ($, on) => {
+  await start($, on, {
+    jobs: [
+      job('docs', { agent: 'claude', started: iso(T0 - 600_000) }),
+      job('fix-login', { asks: asks() }),
+      job('beta', { state: 'failed', ended: iso(T0 - 5_000), error: 'tests failed' }),
+    ],
+    reviews: [],
+    usage: {},
+    commands: [],
+  })
+  const wide = await ourLine($, 160)
+  expect(wide.text).toBe('codex beta failed · codex fix-login asks 2m 05s · claude docs 10m 02s 37k')
+  // Its own color: neither the line's, as what runs, nor the warning color of a failure.
+  expect(partOf(wide.parts, 'asks')?.color).toBe('permission')
+  expect(partOf(wide.parts, ' fix-login')?.color).toBeUndefined()
+  // Where it does not fit, the count of the hidden ones says that one asks; so does the count of all.
+  const narrower = await ourLine($, 'codex beta failed · +2 more, 1 asks'.length + 1)
+  expect(narrower.text).toBe('codex beta failed · +2 more, 1 asks')
+  expect(partOf(narrower.parts, 'asks')?.color).toBe('permission')
+  expect((await ourLine($, 20)).text).toBe('3 jobs, 1 asks')
+})
+
+test('the waiting time follows the job details setting, and a lone job without room says that it asks', {
+  options: { job_details: 'name only' },
+}, async ($, on) => {
+  await start($, on, { jobs: [job('fix-login', { asks: asks() })], reviews: [], usage: {}, commands: [] })
+  expect((await ourLine($, 160)).text).toBe('codex fix-login asks')
+  expect((await ourLine($, 15)).text).toBe('1 job asks')
+})
+
+test('beside the prompt: how many jobs ask, also where the count of all does not fit', {
+  options: { jobs_where: 'beside the prompt', usage_where: 'off' },
+}, async ($, on) => {
+  const world: World = { jobs: [job('fix-login', { asks: asks() }), job('docs')], reviews: [], usage: {}, commands: [] }
+  const { clock } = await start($, on, world)
+  const cell = async (columns: number) => {
+    const ui = await $.ui.mount(besidePrompt(columns))
+    const parts = pieces(await ui.drawn())
+    await ui.unmount()
+    return parts
+  }
+  const wide = await cell(40)
+  expect(wide.map(p => p.text).join('')).toBe('2 jobs, 1 asks')
+  expect(partOf(wide, 'asks')?.color).toBe('permission')
+  expect((await cell(8)).map(p => p.text).join('')).toBe('1 asks')
+  world.errors = ['broken: no such file']
+  await clock.advance(3_000)
+  expect((await cell(40)).map(p => p.text).join('')).toBe("2 jobs, 1 asks, 1 can't be read")
+})
+
+test('an open row shows the question and sends an answer to that question, in the store the row came from', async ($, on) => {
+  const world: World = {
+    jobs: [job('fix-login', { asks: asks({ count: 3 }) })],
+    reviews: [],
+    usage: {},
+    commands: [],
+    env: { ARESX_JOBS_DIR: '/stores/mine' },
+  }
+  const { clock, seen } = await start($, on, world)
+  await run($)
+  const ui = await $.ui.mount(strip)
+  const row = await ui.find({ key: 'open-job:fix-login' })
+  expect(row?.text).toContain('gpt-test · 4m 10s · 37k tokens · asks · waiting 2m 05s')
+  expect(partOf(pieces(row), 'asks')?.color).toBe('permission')
+  expect(await ui.find({ key: ANSWER })).toBeUndefined()
+  await ui.press({ key: 'open-job:fix-login' })
+  expect(await ui.find({ type: 'Text', text: /^Question 2 · waits for an answer until \d\d:\d\d · 2 more after it$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Two tests fail. Fix both, or only the login one?' })).toBeDefined()
+  // A message and Stop stay: they act on the run, not on the question.
+  expect(await ui.find({ key: 'send-job:fix-login@fix-login-1-0' })).toBeDefined()
+  expect(await ui.find({ key: 'stop-job:fix-login' })).toBeDefined()
+
+  await ui.input({ key: ANSWER, text: '   ' })
+  expect(seen.ran.some(argv => argv.includes('answer'))).toBe(false)
+  await ui.input({ key: ANSWER, text: ' --both; $(whoami) ' })
+  const at = seen.ran.findIndex(argv => argv.includes('answer'))
+  expect(seen.ran[at]?.[0]).toMatch(/\/scripts\/codex-job$/)
+  expect(seen.ran[at]?.slice(1)).toEqual(['answer', 'fix-login', '--run', 'fix-login-1', '--question', '2', '--', '--both; $(whoami)'])
+  expect(seen.envs[at]?.ARESX_JOBS_DIR).toBe('/stores/mine')
+  expect(seen.toasts).toContain('Answered question 2 of fix-login.')
+  // Answered here, and no read has said so yet: no field that would only be refused.
+  expect(await ui.find({ type: 'Text', text: 'Question 2 is answered.' })).toBeDefined()
+  expect(await ui.find({ key: ANSWER })).toBeUndefined()
+  expect((await ui.find({ key: 'open-job:fix-login' }))?.text).toContain('· running')
+  // The next question comes with a field of its own.
+  world.jobs[0] = job('fix-login', { asks: asks({ number: 3, text: 'And the footer?', count: 2 }) })
+  await clock.advance(3_000)
+  expect(await ui.find({ type: 'Text', text: 'And the footer?' })).toBeDefined()
+  expect(await ui.find({ key: 'answer-job:fix-login@fix-login-1#3' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('without its run a question is not answered: another job may have the label by now', async ($, on) => {
+  const { seen } = await start($, on, { jobs: [job('fix-login', { run_key: null, asks: asks() })], reviews: [], usage: {}, commands: [] })
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  await ui.input({ key: 'answer-job:fix-login@#2', text: 'Both.' })
+  expect(seen.ran.filter(argv => argv.includes('answer'))).toEqual([])
+  expect(seen.toasts).toEqual(['Could not answer fix-login: the overview named no run to answer'])
+  await ui.unmount()
+})
+
+test('a Claude job\'s question is answered with claude-job', async ($, on) => {
+  const { seen } = await start($, on, { jobs: [job('fix-login', { agent: 'claude', asks: asks() })], reviews: [], usage: {}, commands: [] })
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  await ui.input({ key: ANSWER, text: 'Both.' })
+  expect(seen.ran.find(argv => argv.includes('answer'))?.[0]).toMatch(/\/scripts\/claude-job$/)
+  await ui.unmount()
+})
+
+/** The person moves the strip's focus to an element, as Tab does. */
+const tabTo = ($: Engine, element: string) =>
+  $.ui.focus({ component: 'AbovePrompt', requestId: 'band', plugin: 'aresx', element, origin: { kind: 'person' } })
+
+/** The strip as drawn while the person's keys are elsewhere: in the prompt. */
+const unfocused = { ...strip, requestId: 'elsewhere', props: { ...strip.props, isFocused: false } } as const
+const GONE = 'Question 2 no longer waits for an answer.'
+
+test('an answer that comes too late says what became of the question; its text stays until the field is left', async ($, on) => {
+  const world: World = { jobs: [job('fix-login', { asks: asks() })], reviews: [], usage: {}, commands: [] }
+  const { clock, seen } = await start($, on, world)
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  world.answerFails = 'codex-job: Question 2 of fix-login is not open any more: it was answered before.'
+  world.jobs[0] = job('fix-login')
+  await ui.input({ key: ANSWER, text: 'Only the login', kind: 'change' })
+  await ui.input({ key: ANSWER, text: 'Only the login one.' })
+  expect(seen.toasts).toEqual(['Could not answer fix-login: Question 2 of fix-login is not open any more: it was answered before.'])
+  await clock.advance(3_000)
+  // Enter emptied the field: another takes its place, with the text.
+  expect(await ui.find({ key: ANSWER })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: GONE })).toBeDefined()
+  expect((await ui.find({ key: `${ANSWER}~1` }))?.props).toMatchObject({ value: 'Only the login one.', submitLabel: 'Close' })
+  expect(await ui.find({ key: 'send-job:fix-login@fix-login-1-0' })).toBeDefined()
+  // What became of it was said: Enter now only closes the field.
+  await ui.input({ key: `${ANSWER}~1`, text: 'Only the login one.' })
+  expect(seen.ran.filter(argv => argv.includes('answer'))).toHaveLength(1)
+  expect(await ui.find({ type: 'Input', key: `${ANSWER}~1` })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: `${GONE} Not sent: Only the login one.` })).toBeDefined()
+  // Closing the row drops the text.
+  await ui.press({ key: 'open-job:fix-login' })
+  await ui.press({ key: 'open-job:fix-login' })
+  expect(await ui.find({ type: 'Text', text: 'no longer waits' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an answer that failed for another reason leaves the question, with a field that holds the text', async ($, on) => {
+  const world: World = { jobs: [job('fix-login', { asks: asks() })], reviews: [], usage: {}, commands: [], answerFails: 'the job is busy' }
+  const { clock, seen } = await start($, on, world)
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  await ui.input({ key: ANSWER, text: 'Both.' })
+  await clock.advance(3_000)
+  expect(seen.toasts).toEqual(['Could not answer fix-login: the job is busy'])
+  expect((await ui.find({ key: `${ANSWER}~1` }))?.props).toMatchObject({ value: 'Both.', submitLabel: 'Answer' })
+  expect(await ui.find({ type: 'Text', text: 'no longer waits' })).toBeUndefined()
+  delete world.answerFails
+  await ui.input({ key: `${ANSWER}~1`, text: 'Both.' })
+  expect(seen.toasts.at(-1)).toBe('Answered question 2 of fix-login.')
+  await ui.unmount()
+})
+
+test('a second Enter on the same question sends nothing more', async ($, on) => {
+  const world: World = { jobs: [job('fix-login', { asks: asks() })], reviews: [], usage: {}, commands: [] }
+  let arrive = () => {}
+  world.answerArrives = new Promise(resolve => { arrive = () => resolve(undefined) })
+  const { seen } = await start($, on, world)
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  const first = ui.input({ key: ANSWER, text: 'Both.' })
+  const second = ui.input({ key: ANSWER, text: 'Both.' })
+  await pause(50)
+  arrive()
+  await Promise.all([first, second])
+  expect(seen.ran.filter(argv => argv.includes('answer'))).toHaveLength(1)
+  expect(seen.toasts.filter(t => t.includes('nswer'))).toEqual(['Answered question 2 of fix-login.'])
+  await ui.unmount()
+})
+
+// The engine hands the keys of a field that goes to the element that takes its place: the message field, or the
+// answer field of the next question. Half an answer must not end up there.
+for (const [how, after, next] of [
+  ['answered elsewhere', job('fix-login'), 'send-job:fix-login@fix-login-1-0'],
+  ['another question waits', job('fix-login', { asks: asks({ number: 3, text: 'And the footer?' }) }), 'answer-job:fix-login@fix-login-1#3'],
+  ['the job ended', job('fix-login', { state: 'completed', ended: iso(T0 + 3_000), report: '/state/fix-login/report-1.md' }), 'report-job:fix-login'],
+  ['a new run', job('fix-login', { run: 2, run_key: 'fix-login-2', run_started: iso(T0 + 2_600) }), 'send-job:fix-login@fix-login-2-0'],
+] as const) {
+  test(`a question that goes while its answer is typed leaves the field in place, closed by Enter: ${how}`, async ($, on) => {
+    const world: World = { jobs: [job('fix-login', { asks: asks() })], reviews: [], usage: {}, commands: [] }
+    const { clock, seen } = await start($, on, world)
+    await run($, 'jobs fix-login')
+    const ui = await $.ui.mount(strip)
+    await ui.input({ key: ANSWER, text: 'Only the lo', kind: 'change' })
+    expect(await ui.find({ type: 'Text', text: 'no longer waits' })).toBeUndefined()
+    world.jobs[0] = after
+    await clock.advance(3_000)
+    expect(await ui.find({ type: 'Text', text: GONE })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: 'Two tests fail' })).toBeUndefined()
+    // Still before the element that would have taken its place.
+    const keys = [...(await ui.findAll({ type: 'Input' })), ...(await ui.findAll({ type: 'Button', key: next }))].map(e => e.key)
+    expect(keys[0]).toBe(ANSWER)
+    expect(keys).toContain(next)
+    // The field says "Close" now: Enter sends nothing, though the script would still take it.
+    expect((await ui.find({ key: ANSWER }))?.props).toMatchObject({ submitLabel: 'Close' })
+    await ui.input({ key: ANSWER, text: 'Only the login one' })
+    expect(seen.ran.some(argv => argv.includes('answer'))).toBe(false)
+    expect((await ui.findAll({ type: 'Input' })).filter(e => e.key?.includes('#2'))).toEqual([])
+    expect(await ui.find({ type: 'Text', text: `${GONE} Not sent: Only the login one` })).toBeDefined()
+    expect(seen.ran.some(argv => argv.includes('send'))).toBe(false)
+    await ui.unmount()
+  })
+}
+
+test('an answer field that lost its question goes once the keys are elsewhere, and what was typed shows as not sent', async ($, on) => {
+  const world: World = { jobs: [job('fix-login', { asks: asks() })], reviews: [], usage: {}, commands: [] }
+  const { clock } = await start($, on, world)
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  // The keys are in the field, and nothing is typed yet.
+  await tabTo($, ANSWER)
+  world.jobs[0] = job('fix-login')
+  await clock.advance(3_000)
+  expect(await ui.find({ key: ANSWER })).toBeDefined()
+  const away = await $.ui.mount(unfocused)
+  expect(await away.find({ key: ANSWER })).toBeUndefined()
+  expect(await away.find({ type: 'Text', text: 'no longer waits' })).toBeUndefined()
+  await ui.input({ key: ANSWER, text: 'Only the lo', kind: 'change' })
+  await tabTo($, 'stop-job:fix-login')
+  expect(await ui.find({ key: ANSWER })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: `${GONE} Not sent: Only the lo` })).toBeDefined()
+  await away.unmount()
+  await ui.unmount()
+})
+
+// Claude Code finds the field that takes the characters by its place among the buttons and fields: after that place
+// changed, typing does nothing until the focus moves.
+test('a field that moves while it has the keys gets them again; one that stays, or that the person left, is left alone', async ($, on) => {
+  const older = job('older', { started: iso(T0 - 600_000), run_started: iso(T0 - 600_000) })
+  const world: World = { jobs: [job('fix-login', { asks: asks() }), older], reviews: [], usage: {}, commands: [] }
+  const { clock, seen } = await start($, on, world)
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  const order = async () => (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(key => key?.startsWith('open-'))
+  expect(await order()).toEqual(['open-job:fix-login', 'open-job:older'])
+  await tabTo($, ANSWER)
+  await clock.advance(6_000)
+  expect(seen.moves).toEqual([])
+  // Without its question the job goes below the older one, and its field with it.
+  world.jobs[0] = job('fix-login')
+  await clock.advance(3_100)
+  expect(await order()).toEqual(['open-job:older', 'open-job:fix-login'])
+  await clock.advance(100)
+  expect(seen.moves).toEqual(['open-job:fix-login', ANSWER])
+  await clock.advance(6_000)
+  expect(seen.moves).toHaveLength(2)
+  // The message field too: it moves up as the answer field that was left goes, and again with the row above it.
+  const message = 'send-job:fix-login@fix-login-1-0'
+  await tabTo($, message)
+  expect(await ui.find({ key: ANSWER })).toBeUndefined()
+  await clock.advance(100)
+  expect(seen.moves.slice(2)).toEqual(['open-job:fix-login', message])
+  world.jobs.pop()
+  await clock.advance(3_100)
+  expect(await order()).toEqual(['open-job:fix-login'])
+  await clock.advance(100)
+  expect(seen.moves.slice(4)).toEqual(['open-job:fix-login', message])
+  // A button takes its key press wherever it is.
+  await tabTo($, 'stop-job:fix-login')
+  world.jobs.push(older)
+  await clock.advance(3_100)
+  expect(await order()).toHaveLength(2)
+  await clock.advance(100)
+  expect(seen.moves).toHaveLength(6)
+  await ui.unmount()
+})
+
+test('another job store takes the row away: what was typed and not sent is told', async ($, on) => {
+  const world: World = { jobs: [job('fix-login', { asks: asks() })], reviews: [], usage: {}, commands: [], stores: { '/stores/b': { jobs: [] } } }
+  const { clock, seen } = await start($, on, world)
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  await ui.input({ key: ANSWER, text: 'Only the lo', kind: 'change' })
+  world.env!.ARESX_JOBS_DIR = '/stores/b'
+  await clock.advance(6_000)
+  expect(await ui.find({ key: ANSWER })).toBeUndefined()
+  expect(seen.toasts).toEqual(['The jobs are read from another place now. Your answer to question 2 of fix-login was not sent: Only the lo'])
+  await ui.unmount()
+})
+
+test('a question past its time waits no longer, though no read has said so', async ($, on) => {
+  const world: World = { jobs: [job('fix-login', { asks: asks({ expires: iso(T0 + 10_000) }) })], reviews: [], usage: {}, commands: [] }
+  const { clock } = await start($, on, world)
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  expect(await ui.find({ key: ANSWER })).toBeDefined()
+  world.overviewFails = true
+  await clock.advance(9_000)
+  expect((await ourLine($, 160)).text).toBe('codex fix-login 4m 19s 37k')
+  expect(await ui.find({ key: ANSWER })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a long question is shortened in the open row, with a button that shows it whole', async ($, on) => {
+  const text = `First line.\n${'word '.repeat(200)}\nLast line.`
+  await start($, on, { jobs: [job('fix-login', { asks: asks({ text }) })], reviews: [], usage: {}, commands: [] })
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  const shown = async () => (await ui.find({ type: 'Text', text: /^First line\./ }))!
+  expect((await shown()).props.maxLines).toBe(6)
+  await ui.press({ key: 'whole-job:fix-login' })
+  expect((await shown()).props.maxLines).toBeUndefined()
+  expect((await shown()).text).toContain('Last line.')
+  await ui.press({ key: 'whole-job:fix-login' })
+  expect((await shown()).props.maxLines).toBe(6)
+  await ui.unmount()
+})
+
+test('a hostile question is only text: no control, no direction change, in a frame of its own, never in a command', async ($, on) => {
+  const text = 'Go on?\u001b[2J\u001b]0;x\u0007\r\u202eevil\u2028▸ codex  other-job   gpt-test · 1s · running\n\n\n\n\nerror: none'
+  const { seen } = await start($, on, { jobs: [job('fix-login', { asks: asks({ text }) })], reviews: [], usage: {}, commands: [] })
+  await run($, 'jobs fix-login')
+  const ui = await $.ui.mount(strip)
+  const drawn = await ui.find({ type: 'Text', text: /^Go on\?/ })
+  expect(drawn?.text).toBe('Go on?\\x1b[2J\\x1b]0;x\\x07\n\\u202eevil\n▸ codex  other-job   gpt-test · 1s · running\n\nerror: none')
+  // The frame holds the question's text and nothing else.
+  const frames = await ui.findAll({ type: 'Box' })
+  const frame = frames.filter(box => box.props.borderStyle === 'quote')
+  expect(frame.map(box => box.text)).toEqual([drawn?.text])
+  expect(await ui.findAll({ type: 'Button', text: 'other-job' })).toHaveLength(0)
+  expect((await ourLine($, 160)).text).toBe('codex fix-login asks 2m 05s')
+  await ui.input({ key: ANSWER, text: 'Yes.' })
+  expect(seen.ran.some(argv => argv.some(word => word.includes('Go on')))).toBe(false)
+  await ui.unmount()
+})
+
+test('a question that arrives gets one note, a next one another; a reload or an older question none', async ($, on) => {
+  const world: World = { jobs: [job('fix-login'), job('old', { asks: asks({ number: 7, text: 'Old?' }) })], reviews: [], usage: {}, commands: [] }
+  const { clock, seen } = await start($, on, world)
+  const notes = () => seen.toasts.filter(t => t.includes(' asks ('))
+  expect(notes()).toEqual([])
+  world.jobs[0] = job('fix-login', { asks: asks({ text: `Fix both,\nor only the login one? ${'x'.repeat(200)}` }) })
+  await clock.advance(9_000)
+  expect(notes()).toHaveLength(1)
+  expect(notes()[0]).toMatch(/^codex job fix-login asks \(\/aresx jobs fix-login\): "Fix both, or only the login one\? x+…"$/)
+  expect(notes()[0]!.length).toBeLessThan(110)
+  world.jobs[0] = job('fix-login', { asks: asks({ number: 3, text: 'And the footer?' }) })
+  // A job started since the last read that already asks.
+  world.jobs.push(job('quick', { run_started: iso(T0 + 9_500), asks: asks({ number: 1, text: 'Which branch?', time: iso(T0 + 11_400) }) }))
+  // One that comes into view with a question from long before (another conversation resumed).
+  world.jobs.push(job('resumed', { asks: asks({ number: 4, text: 'Still there?' }) }))
+  await clock.advance(6_000)
+  expect(notes().slice(1)).toEqual([
+    'codex job fix-login asks (/aresx jobs fix-login): "And the footer?"',
+    'codex job quick asks (/aresx jobs quick): "Which branch?"',
+  ])
+  expect((await ourLine($, 200)).text).toContain('codex resumed asks ')
+})
+
+test('a question is no failure: no note under "failures only"', { options: { toasts: 'failures only' } }, async ($, on) => {
+  const world: World = { jobs: [job('fix-login')], reviews: [], usage: {}, commands: [] }
+  const { clock, seen } = await start($, on, world)
+  world.jobs[0] = job('fix-login', { asks: asks() })
+  await clock.advance(3_000)
+  expect((await ourLine($, 160)).text).toMatch(/ asks /)
+  expect(seen.toasts).toEqual([])
+})
+
+test('a job without `asks` (an older script), with a question that can\'t be read, or finishing shows no question', async ($, on) => {
+  await start($, on, {
+    jobs: [
+      job('older'),
+      job('none', { asks: null }),
+      job('odd', { asks: asks({ number: 'two' }) }),
+      job('undated', { asks: asks({ time: 'x' }) }),
+      job('closing', { state: 'finishing', asks: asks() }),
+    ],
+    reviews: [],
+    usage: {},
+    commands: [],
+  })
+  const line = (await ourLine($, 200)).text
+  expect(line).not.toContain('asks')
+  for (const name of ['older', 'none', 'odd', 'undated', 'closing']) expect(line).toContain(`codex ${name} 4m`)
+})
+
+test('a read an older version stored, whose rows know no questions, is never shown', async ($, on) => {
+  const older = storedFeed([shownRow('older')], T0, true, OWN_SOURCE.replace(/^\d+/, '3'))
+  const { seen } = await start($, on, { jobs: RUNNING, reviews: [], usage: {}, commands: [], store: { [`feed:${older.source}`]: older, 'feed:3:/home/test/.local/state/aresx-jobs': older } })
+  expect(seen.ran.some(argv => argv.includes('overview'))).toBe(true)
+  expect((await ourLine($, 160)).text).toBe('codex fix-login 4m 10s 37k')
+})
 
 test('after a reload with other accounts, a reading held for an earlier account never shows as a current one\'s', async ($, on) => {
   // Before the reload the line showed a work account at 95%; now no accounts are set (the default Codex home).

@@ -6,12 +6,13 @@ import type { LineColor, Settings } from './settings'
 import { configRefusal, parseShortName } from './settings'
 import { HIDDEN_STRIP, NO_LINES, NO_NOTICE, NO_PANEL, NO_USAGE } from './atoms'
 import { lineRows, stripRows } from './feed'
-import { fitLine, jobsCell, width } from './statusline'
+import { askingSegments, fitLine, jobsCell, width } from './statusline'
 import type { Segment } from './statusline'
 import { usageCell, usageSegments } from './usage'
 import { noteConversation, startPolling, scopeOf, tellOnce } from './poll'
 import type { Poller } from './poll'
-import { drawStrip, isStripShown } from './strip'
+import { keepField, noteFocused } from './focus'
+import { ASK_COLOR, drawStrip, isStripShown, noteFocus } from './strip'
 import { runCommand, runCommandOff } from './commands'
 import type { SettingsHelp } from './commands'
 import { drawingTime, jobsView } from './source'
@@ -39,9 +40,13 @@ const LINE_COLORS: Record<LineColor, { color?: Color; dimColor?: true }> = {
   orange: { color: '#D77757' },
 }
 
-/** How a run of the line is drawn: the warning color, dim, or the line's own color from the settings. */
+/**
+ * How a run of the line is drawn: the warning color, the color a question waits in, dim, or the line's own color from
+ * the settings.
+ */
 export function toneProps(tone: Segment['tone'], color: LineColor): { color?: Color; dimColor?: true } {
   if (tone === 'warn') return { color: 'warning' }
+  if (tone === 'ask') return { color: ASK_COLOR }
   if (tone === 'dim') return { dimColor: true }
   return LINE_COLORS[color]
 }
@@ -235,7 +240,7 @@ export const register: Register = (on, given) => {
     )
   })
 
-  // The small spot beside the typing line, in the fullscreen layout: "2 jobs", "Codex 39% 86%".
+  // The small spot beside the typing line, in the fullscreen layout: "2 jobs, 1 asks", "Codex 39% 86%".
   on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
     const current = await settingsOf($)
     if (!current.isOn) return next(e)
@@ -245,11 +250,14 @@ export const register: Register = (on, given) => {
     const now = await drawingTime($)
     const { feed, clock } = await jobsView($, now)
     const health = { ...clock, unreadable: feed?.errors.length ?? 0 }
-    const jobs = wantsJobs ? jobsCell(lineRows(feed, await scopeOf($, current), clock.at), health) : []
+    const rows = wantsJobs ? lineRows(feed, await scopeOf($, current), clock.at) : []
+    const jobs = wantsJobs ? jobsCell(rows, health) : []
     const usage = wantsUsage ? usageCell(await read($, usageAtom), current, now) : []
-    let segments: Segment[] = jobs.length && usage.length ? [...jobs, { text: ' · ', tone: 'dim' }, ...usage] : [...jobs, ...usage]
-    if (width(segments) > e.props.maxColumns) segments = width(jobs) <= e.props.maxColumns ? jobs : []
-    if (segments.length === 0) return next(e)
+    const all: Segment[] = jobs.length && usage.length ? [...jobs, { text: ' · ', tone: 'dim' }, ...usage] : [...jobs, ...usage]
+    // Where not all of it fits, the jobs stay; where those don't, a question waiting does.
+    const asking = clock.staleFor === null ? askingSegments(rows) : []
+    const segments = [all, jobs, asking].find(cell => cell.length > 0 && width(cell) <= e.props.maxColumns)
+    if (!segments) return next(e)
     const { Text } = $.ui.resolve(e)
     return (
       <Text wrap="truncate">
@@ -269,17 +277,34 @@ export const register: Register = (on, given) => {
     const { feed, source, clock } = await jobsView($, now)
     const rows = stripRows(feed, await scopeOf($, current), clock.at)
     const strip = await read($, stripAtom)
-    if (!isStripShown(strip, rows, current)) return next(e)
+    if (!isStripShown(strip, rows, current)) {
+      keepField($, e.requestId, null)
+      return next(e)
+    }
     const lines = await read($, linesAtom)
     const unreadable = feed?.errors ?? []
-    const view = { rows, strip, lines, source, now, at: clock.at, staleFor: clock.staleFor, isRead: clock.isRead, unreadable }
-    return drawStrip($.ui.resolve(e), $, view, {
+    const { at, staleFor, isRead } = clock
+    const view = { rows, strip, lines, source, now, at, staleFor, isRead, unreadable, columns: e.props.bodyColumns, isFocused: e.props.isFocused !== false }
+    const tree = drawStrip($.ui.resolve(e), $, view, {
       settings: current,
       readLines: () => poller?.lines() ?? Promise.resolve(),
       readSoon: () => poller?.soon(),
       problem: () => poller?.problem() ?? null,
     })
+    keepField($, e.requestId, tree)
+    return tree
   })
+
+  // Which of the strip's elements the person moved to: an answer field stays while it has the keys. Observing only;
+  // the plugin's own moves only give a field its keys back.
+  on('ui.focus', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const moved = await next(e)
+    if (moved.deny === undefined && e.origin.kind === 'person') {
+      noteFocused(e.requestId, e.element)
+      await noteFocus($, e.element)
+    }
+    return moved
+  }).catch(($, e, next) => next(e))
 
   // The settings menu /aresx settings opens. A saved setting reloads the plugin; the pane stays open and this hook,
   // loaded again, draws the menu with the new settings, its cursor and note kept in $.state.

@@ -221,7 +221,7 @@ class SpecTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "REVIEW_VERIFY_CODEX_JOB"}
         with patch.dict(os.environ, env, clear=True), patch.object(rv.shutil, "which", return_value="/elsewhere/codex-job"):
             runner = rv.Runner({"folder": "."}, rv.arguments(["--range", "main..HEAD"]))
-        self.assertEqual(runner.codex_job, [sys.executable, str(ROOT / "scripts/codex-job")])
+        self.assertEqual(runner.codex_job, [*rv.processes.PYTHON, str(ROOT / "scripts/codex-job")])
 
     def test_claude_reviewers_refuse_paths_with_pattern_characters(self):
         # The paths go into a Claude reviewer's rules, where these characters are patterns: refuse before any agent.
@@ -712,7 +712,8 @@ class PipelineTests(unittest.TestCase):
         api_wrapper.chmod(0o755)
         credentials = dict.fromkeys(("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "SERVICE_TOKEN", "SERVICE_API_KEY",
                                      "SERVICE_SECRET", "service_secret", "AWS_ACCESS_KEY_ID"), "not-a-real-credential")
-        self.env = dict(os.environ, **credentials, FAKE_AGENTS_DIR=str(self.state),
+        inherited = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # a git hook sets GIT_DIR
+        self.env = dict(inherited, **credentials, FAKE_AGENTS_DIR=str(self.state),
                         FAKE_CREDENTIAL_NAMES=" ".join(credentials),
                         REVIEW_VERIFY_CODEX_JOB=str(bin_dir / "codex-job"),
                         CLAUDE_BIN=str(bin_dir / "claude"),

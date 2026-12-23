@@ -28,7 +28,7 @@ export async function drawingTime($: EngineInterface): Promise<number> {
  * The shape of a feed, in its source and so in the shared read's key: a session of another version of the plugin
  * (an installed one beside a development copy) keeps its reads apart. Raise it whenever Feed or Row changes.
  */
-export const FEED_SHAPE = 3
+export const FEED_SHAPE = 4
 
 /** What the environment and the session say about where the job store is. */
 export type StoreEnv = { home: string | null; jobsDir: string | null; stateHome: string | null }

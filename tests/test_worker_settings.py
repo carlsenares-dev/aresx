@@ -98,7 +98,7 @@ class Settings(unittest.TestCase):
                 store.fail(path, job, failure, post=False)
             else:
                 job["state"] = job["runs"][-1]["proposal"]["state"]
-                store.finish_run(job)
+                store.finish_run(path, job)
         return store.read(path)
 
     def test_every_point_where_a_continue_can_end(self):
@@ -159,7 +159,7 @@ class Settings(unittest.TestCase):
                     record["runs"][-1]["deadline"] = time.time()
                 await asyncio.sleep(.3)
 
-        with mock.patch.object(worker, "session_for", lambda job: SlowToClose()):
+        with mock.patch.object(worker, "session_for", lambda job, path: SlowToClose()):
             asyncio.run(worker.supervise(path))
         run = store.read(path)["runs"][-1]
         self.assertEqual(run["proposal"], {"state": "completed", "error": None})

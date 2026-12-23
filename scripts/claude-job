@@ -1,5 +1,10 @@
-#!/usr/bin/env python3
-"""Run and steer Claude Code as a background job."""
+#!/bin/sh
+''':' # sh runs these lines, Python reads them as text: aresx/python.sh picks the Python that runs this file.
+aresx_run=$0; [ ! -L "$0" ] || aresx_run=$(/usr/bin/readlink -f "$0")
+case $aresx_run in ''|*/*) ;; *) [ ! -f "$0" ] || aresx_run=./$0 ;; esac # `sh codex-job` in its own folder
+aresx_run=${aresx_run%/*}/aresx/python.sh; [ -r "$aresx_run" ] || exec python3 "$0" "$@"
+exec /bin/sh "$aresx_run" "$0" "$@"
+''' """Run and steer Claude Code as a background job."""
 import sys
 
 if sys.platform not in ("darwin", "linux"):

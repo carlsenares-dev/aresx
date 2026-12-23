@@ -6,14 +6,15 @@ import type { AccountUsage, Feed, Limits, Outcome, Row, Source } from './state'
 import type { Settings } from './settings'
 import { settingsOf } from './ground'
 import { HIDDEN_STRIP, NO_CONVERSATION, NO_FEED, NO_LINES, NO_SOURCE, NO_TOLD, NO_USAGE } from './atoms'
-import { inScope, isAhead, lineRows, parseOverview, stripRows, takes } from './feed'
+import { inScope, isAhead, lineRows, parseOverview, standing, stripRows, takes } from './feed'
 import type { Scope } from './feed'
 import { readLimits, readLog, readOverview } from './actions'
 import { figuresAt, hasFigures, ownReadings, parseLimits, usageKey } from './usage'
 import { outputLines } from './lines'
 import { sharedRead } from './shared'
-import { isStripShown } from './strip'
+import { isStripShown, takeUnsent } from './strip'
 import { clockText } from './format'
+import { questionWords, quoted } from './question'
 import { jobsView, sourceId, storeFolder } from './source'
 
 const conversationAtom = atom({ plugin: 'aresx', key: 'conversation' } as const, NO_CONVERSATION)
@@ -108,6 +109,21 @@ export function endText(row: Row, settings: Settings): string | null {
 }
 
 /**
+ * Characters of a question its toast shows: with the job's name twice it fits the few narrow lines a toast has. They
+ * come last, so that nothing in them can pass for a word of ours after them.
+ */
+const TOLD_QUESTION = 50
+
+/** The toast for a question a job now waits with, or null when the settings want none: it is no failure. */
+export function askText(row: Row, settings: Settings): string | null {
+  if (settings.toasts !== 'ends and failures' || !row.asks) return null
+  return `${row.family} job ${row.name} asks (/aresx jobs ${row.name}): ${quoted(row.asks.text, TOLD_QUESTION)}`
+}
+
+/** What this session has seen of a run: how it stood, and the last question it asked (0: none). */
+type Known = { outcome: Outcome; asked: number }
+
+/**
  * Starts the reads and the clock for this session; the timers end when the module reloads. `settingsNow` answers the
  * settings as they are now: a settings change reloads the module, but the accounts found can change without one
  * (Look again in the settings menu).
@@ -120,8 +136,8 @@ export function startPolling($: EngineInterface): Poller {
   let wantsFresh = false
   let isBusy = false
   let lastProblem: string | null = null
-  // The outcome of each run this session saw (`key@run`), to toast those that end; null until the source's first read.
-  let known: Map<string, Outcome> | null = null
+  // Each run this session saw (`key@run`), to toast its end and its questions; null until the source's first read.
+  let known: Map<string, Known> | null = null
   let lastReadAt = 0
   // The usage pass under way, if one is: the timer and /aresx usage both wait for it rather than queue another.
   let usagePass: Promise<AccountUsage[]> | null = null
@@ -151,9 +167,12 @@ export function startPolling($: EngineInterface): Poller {
     await update($, sourceAtom, () => source)
     await update($, feedAtom, () => null)
     await update($, linesAtom, () => null)
-    await update($, stripAtom, s => ({ ...s, open: null, armed: null }))
+    await update($, stripAtom, s => ({ ...s, open: null, armed: null, typing: null }))
     known = null
     lastReadAt = 0
+    // An answer being typed goes with its row: its job is in the store left behind.
+    const unsent = takeUnsent()
+    if (unsent) $.ui.toast(`The jobs are read from another place now. Your answer to ${questionWords(unsent.question)} was not sent: ${unsent.text}`)
     return source
   }
 
@@ -169,20 +188,26 @@ export function startPolling($: EngineInterface): Poller {
     return held.value
   }
 
-  function toastEnds(feed: Feed, scope: Scope, settings: Settings): void {
-    const rows = feed.rows.filter(r => inScope(r, scope))
-    if (known) {
+  function toastNews(feed: Feed, scope: Scope, settings: Settings, now: number): void {
+    const rows = feed.rows.filter(r => inScope(r, scope)).map(r => standing(r, now))
+    const seen = known
+    if (seen) {
       for (const row of rows) {
-        // By run: a run not seen before that ended since the last read is told too (a quick continuation).
-        const before = known.get(runOf(row))
+        // By run: a run not seen before that ended or asked since the last read is told too (a quick continuation).
+        const before = seen.get(runOf(row))
         const endedSince = row.endedMs !== null && row.endedMs > lastReadAt
-        if (row.outcome !== 'running' && (before === 'running' || (before === undefined && endedSince))) {
+        if (row.outcome !== 'running' && (before?.outcome === 'running' || (before === undefined && endedSince))) {
           const text = endText(row, settings)
+          if (text) $.ui.toast(text)
+        }
+        if (row.asks && (before ? row.asks.number > before.asked : row.asks.askedMs > lastReadAt)) {
+          const text = askText(row, settings)
           if (text) $.ui.toast(text)
         }
       }
     }
-    known = new Map(rows.map(r => [runOf(r), r.outcome]))
+    const asked = (row: Row) => row.asks?.number ?? seen?.get(runOf(row))?.asked ?? 0
+    known = new Map(rows.map(r => [runOf(r), { outcome: r.outcome, asked: asked(r) }]))
     lastReadAt = feed.readAt
   }
 
@@ -222,11 +247,12 @@ export function startPolling($: EngineInterface): Poller {
       }
       const incoming = await readFeed(source, isFresh)
       let feed = await read($, feedAtom)
-      if (incoming && takes(feed, incoming, source.id, await $.clock.now())) {
+      const now = await $.clock.now()
+      if (incoming && takes(feed, incoming, source.id, now)) {
         feed = incoming
         await update($, feedAtom, () => incoming)
         const current = await settingsNow()
-        toastEnds(incoming, await scopeOf($, current), current)
+        toastNews(incoming, await scopeOf($, current), current, now)
       }
       await readLines(source).catch(() => undefined)
       next = interval(feed?.source === source.id ? feed : null)

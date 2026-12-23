@@ -1,10 +1,10 @@
 """The jobs a Codex session shows: the overview's records as rows, which of them belong to the session, in order.
 
 The same rules as the Claude side (display/feed.ts): a job's current run, a review's stage, ended ones for a
-minute, a failed one first. A row's `session` is the Codex thread that started it (`caller.codex_thread`, from
-`CODEX_THREAD_ID`), which is the status-line snapshot's `thread.id`.
+minute, a failed one first, then the ones that wait for an answer. A row's `session` is the Codex thread that
+started it (`caller.codex_thread`, from `CODEX_THREAD_ID`), which is the status-line snapshot's `thread.id`.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .. import overview, store
 
@@ -21,6 +21,14 @@ REVIEW_OUTCOMES = {"running": ("running", "running"), "complete": ("done", "done
 
 
 @dataclass(frozen=True)
+class Question:
+    """The question a job waits for an answer to: when it was asked and until when it waits. Its text is left out: the
+    row has no room for it, and a model wrote it."""
+    asked: float
+    expires: float
+
+
+@dataclass(frozen=True)
 class Row:
     key: str
     family: str
@@ -33,6 +41,7 @@ class Row:
     stage: object
     session: object
     folder: object
+    asks: object = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +71,14 @@ def _caller(record):
     return _text(caller.get("codex_thread")) if isinstance(caller, dict) else None
 
 
+def _question(value):
+    """A job's `asks`; None for none and for one that can't be read."""
+    if not isinstance(value, dict):
+        return None
+    asked, expires = _time(value.get("time")), _time(value.get("expires"))
+    return None if asked is None or expires is None else Question(asked, expires)
+
+
 def job_row(job):
     label, started = _text(job.get("label")), _time(job.get("run_started"))
     if not label or started is None or job.get("agent") not in ("codex", "claude"):
@@ -73,7 +90,8 @@ def job_row(job):
     return Row(key=f"job:{label}", family=job["agent"], name=label, outcome=outcome, word=word, started=started,
                ended=None if outcome == "running" else _time(job.get("ended")),
                tokens=_count(tokens.get("input")) + _count(tokens.get("output")) if isinstance(tokens, dict) else None,
-               stage=None, session=_caller(job), folder=_text(job.get("worktree")))
+               stage=None, session=_caller(job), folder=_text(job.get("worktree")),
+               asks=_question(job.get("asks")) if word == "running" else None)
 
 
 def _fraction(value):
@@ -131,16 +149,23 @@ def _within(row, now, seconds):
     return row.ended is None or now - row.ended < seconds
 
 
+def _standing(row, now):
+    """The row as it stands at `now`: a question past its time waits no longer, whatever the last read says."""
+    return replace(row, asks=None) if row.asks and now >= row.asks.expires else row
+
+
 def line_rows(feed, which, thread_id, cwd, now):
-    """What runs, and what ended in the last minute: failed first, then running (oldest first), then ended
-    (newest first)."""
+    """What runs, and what ended in the last minute: failed first, then what waits for an answer (the longest
+    first), then running (oldest first), then ended (newest first)."""
     if feed is None:
         return []
-    rows = [r for r in feed.rows if in_scope(r, which, thread_id, cwd) and _within(r, now, LINGER)]
-
-    def rank(r):
-        return 0 if r.outcome == "failed" else 1 if r.outcome == "running" else 2
+    rows = [_standing(r, now) for r in feed.rows
+            if in_scope(r, which, thread_id, cwd) and _within(r, now, LINGER)]
 
     def order(r):
-        return (rank(r), r.started if rank(r) == 1 else -(r.ended or 0))
+        if r.outcome == "failed":
+            return 0, -(r.ended or 0)
+        if r.asks:
+            return 1, r.asks.asked
+        return (2, r.started) if r.outcome == "running" else (3, -(r.ended or 0))
     return sorted(rows, key=order)

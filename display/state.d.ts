@@ -9,6 +9,12 @@ export type Family = 'codex' | 'claude' | 'review'
 /** How to open a finished job's own conversation: the command, its folder and its environment. */
 export type Resume = { argv: string[]; cwd: string; env: Record<string, string> }
 
+/**
+ * The question a job waits for an answer to: the oldest open one of its current run. `text` is the agent's own, made
+ * safe to draw (`questionText`); `count` says how many are open, this one included.
+ */
+export type Question = { number: number; text: string; askedMs: number; expiresMs: number; count: number }
+
 /** One job or review, as `overview` reported it, in the display's terms. */
 export type Row = {
   /** `job:<label>` or `review:<id>`: unique, and what the strip opens by. */
@@ -25,6 +31,8 @@ export type Row = {
    * running). A job "finishing" has sealed its outcome and only closes its agent: it runs, but takes neither.
    */
   canAct: boolean
+  /** The question a running job waits with; null when it waits for no answer, and for a review. */
+  asks: Question | null
   model: string | null
   /** The run the row shows (a job's run key, a review's id): what Send and Stop act on, and only while it runs. */
   run: string | null
@@ -95,6 +103,18 @@ export type Strip = {
   dismissed: string[]
   /** Counts sends, so the message field starts empty again after each. */
   sent: number
+  /**
+   * The question (`questionKey`) whose answer field has the keys. The field stays while it has them, also once its
+   * question no longer waits: the engine would hand them to the next field, and half an answer would go to the job as
+   * a message.
+   */
+  typing: string | null
+  /** The last answer that could not be sent: Enter empties a field, so the next one starts with its text. */
+  refused: { question: string; text: string; tries: number } | null
+  /** The question (`questionKey`) this session answered last: it is shown as answered until a read says so too. */
+  answered: string | null
+  /** The question (`questionKey`) shown in full; any other is shortened. */
+  whole: string | null
 }
 
 /**

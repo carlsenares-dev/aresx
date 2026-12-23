@@ -1,9 +1,10 @@
 """The Codex side of a job: Codex app-server JSON-RPC (protocol.py) behind the worker's session interface."""
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from . import processes, protocol
+from . import ask, processes, protocol
 from .processes import JobError
 from .worker import Reopen, Retry, TurnEnded
 
@@ -18,6 +19,9 @@ FIELDS = {"input": "inputTokens", "cached": "cachedInputTokens",
 def environment():
     env = processes.clean_env()
     env["CODEX_BIN"] = protocol.binary()
+    if env.get("CODEX_HOME"):
+        # Codex would look a relative one up in the job's folder, where the repository can supply it.
+        env["CODEX_HOME"] = home()
     return env
 
 
@@ -29,6 +33,8 @@ PROFILE = "profile:"  # a job's sandbox when -c default_permissions=NAME selects
 REVIEW_PROFILE = "aresx-review"
 REVIEW_OUTPUT_HEAD = 48 * 1024
 REVIEW_OUTPUT_TAIL = 8 * 1024
+# Codex gives an MCP server 10 seconds to start, too few on a busy machine for a run that can't do without it.
+ASK_START_TIMEOUT = 60
 
 
 def profile_name(config):
@@ -67,6 +73,24 @@ def sandbox_policy(mode, extra, effective, configured=None):
     return policy
 
 
+def toml_string(text):
+    """A TOML basic string. json.dumps alone escapes characters outside the Basic Multilingual Plane as surrogate
+    pairs, which TOML refuses, and leaves DEL, which TOML wants escaped."""
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def ask_config(server):
+    """The -c overrides that give a job the server of its `ask` tool."""
+    if not server:
+        return []
+    values = {"command": toml_string(server["command"]), "args": f"[{', '.join(map(toml_string, server['args']))}]",
+              "required": "true",  # without the tool the run fails, rather than going on and never asking
+              "startup_timeout_sec": ASK_START_TIMEOUT, "tool_timeout_sec": server["timeout"],
+              # The approval policy is never, under which Codex otherwise refuses the call.
+              "default_tools_approval_mode": '"approve"'}
+    return [f"mcp_servers.{ask.NAME}.{key}={value}" for key, value in values.items()]
+
+
 def history(turns):
     """Codex thread turns as the worker's history entries."""
     result = []
@@ -84,7 +108,8 @@ def history(turns):
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, path=None):
+        self.path = path  # the job's folder
         self.rpc = None
         self.thread = None
         self.models = []
@@ -100,10 +125,13 @@ class Session:
 
     @asynccontextmanager
     async def connect(self, job):
-        self.config = await protocol.profile_config(job["profile"], job["config"])
+        # Both need the ask server: the profile's settings go to the thread as a whole, and an mcp_servers table of its
+        # own would replace the one Codex starts with.
+        overrides = [*job["config"], *ask_config(ask.server(job, self.path))]
+        self.config = await protocol.profile_config(job["profile"], overrides)
         # The reply field that names the active permission profile is part of Codex's experimental API.
         experimental = profile_name(job["config"]) is not None
-        async with protocol.connect(job["worktree"], job["config"], experimental=experimental) as rpc:
+        async with protocol.connect(job["worktree"], overrides, experimental=experimental) as rpc:
             self.rpc = rpc
             yield self
 
@@ -111,15 +139,20 @@ class Session:
         rpc = self.rpc
         self.models = await rpc.models(self.config.get("model_provider"))
         self.check_model(opts["model"])
-        params = dict(model=opts["model"], cwd=job["worktree"], approvalPolicy="never", config=self.config)
+        # No cwd for a new thread: it opens in the app-server's folder, which is the job's. Codex takes a cwd together
+        # with a sandbox that may write there as the user trusting the project: it saves that in the user's
+        # configuration and starts what the repository's .codex folder configures, outside the sandbox.
+        params = dict(model=opts["model"], approvalPolicy="never", config=self.config)
         if legacy(opts["sandbox"]):
             params["sandbox"] = opts["sandbox"]  # given, it replaces the permission profile
         method = "thread/start"
         if job["thread_id"]:
             method = "thread/resume"
+            params["cwd"] = job["worktree"]
             unknown = (any(m.get("ack_pending") for m in job["messages"])
                        or any(t.get("history_pending") for t in job["turns"]))
             params.update(threadId=job["thread_id"], excludeTurns=not unknown)
+        ignored = await self.ignored_folders(job)
         result = await rpc.call(method, params, protocol.THREAD_TIMEOUT)
         if result.get("approvalPolicy") != "never":
             raise JobError("Codex did not grant approval policy never")
@@ -134,7 +167,20 @@ class Session:
         self.effective = result["sandbox"]
         self.default_effort = result.get("reasoningEffort")
         self.session_file = result["thread"].get("path")
-        return {"thread": self.thread, "history": history(result["thread"].get("turns", []))}
+        return {"thread": self.thread, "history": history(result["thread"].get("turns", [])),
+                "ignored_folders": ignored}
+
+    async def ignored_folders(self, job):
+        """The repository's .codex folders whose configuration, hooks and rules Codex leaves out because the user has
+        not trusted the project, each with Codex's own words on how to change that."""
+        if self.config.get("projects"):
+            return []  # the profile decides on trust itself, which this reply doesn't know
+        try:
+            layers = (await self.rpc.call("config/read", {"includeLayers": True, "cwd": job["worktree"]})).get("layers")
+        except protocol.Rejected:
+            return []  # opening the thread reports a configuration that Codex can't read
+        return [{"folder": layer["name"]["dotCodexFolder"], "reason": layer["disabledReason"]} for layer in layers or []
+                if layer["name"]["type"] == "project" and layer.get("disabledReason")]
 
     def remember(self, record, opts):
         if opts["sandbox"] == record["defaults"]["sandbox"]:

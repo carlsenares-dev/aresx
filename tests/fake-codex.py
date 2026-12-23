@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Offline JSON-RPC fixture. Messages starting with 'finish' complete their turn."""
+"""Offline JSON-RPC fixture. Messages starting with 'finish' complete their turn. A turn that starts with 'ask TEXT' calls
+the job's `ask` tool with TEXT, and completes with the answer as its report."""
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import select
 import time
 import subprocess
 import sys
+import threading
 import uuid
 
 base = Path(os.environ["FAKE_CODEX"])
@@ -30,12 +32,53 @@ if "generate-json-schema" in args:
 assert args[:2] == ["app-server", "--stdio"]
 thread = turn = None
 total = 0
+ask = None  # the client of the job's `ask` server
+writing = threading.Lock()
 rates = {"primary": {"usedPercent": 21, "resetsAt": 23456, "windowDurationMins": 300},
          "secondary": {"usedPercent": 43, "resetsAt": 34567, "windowDurationMins": 10080}}
 
 
 def write(data):
-    print(json.dumps(data), flush=True)
+    with writing:
+        print(json.dumps(data), flush=True)
+
+
+def flag_config():
+    """The MCP servers that the -c overrides name. TOML's strings, lists and numbers in them are JSON as well."""
+    servers = {}
+    for override in args[2:]:
+        key, _, value = override.partition("=")
+        if key.startswith("mcp_servers."):
+            _, name, setting = key.split(".")
+            servers.setdefault(name, {})[setting] = json.loads(value)
+    return {"mcp_servers": servers} if servers else {}
+
+
+def start_ask(config):
+    """As Codex does, a thread's own mcp_servers table replaces the one from the command line."""
+    server = (config or flag_config()).get("mcp_servers", {}).get("aresx_job")
+    if not server:
+        return None
+    from mcp_client import Client  # here, so a copy of this file runs from another folder, as with fake-claude.py
+    assert server["required"] is True and server["default_tools_approval_mode"] == "approve"
+    client = Client(server["command"], server["args"])
+    assert client.initialize() == ["ask"]
+    return client
+
+
+def ask_session(question):
+    """The turn's call. It ends the turn with the answer; a cancelled call gets none."""
+    global call
+    call = ask.ask(question)
+
+    def finish(call=call):
+        answer = ask.result(call, timeout=None)
+        if answer:
+            complete(f"told: {answer[0]}", "completed")
+    threading.Thread(target=finish, daemon=True).start()
+
+
+call = None  # the call that the turn waits for
 
 
 def notify(method, **params):
@@ -133,7 +176,10 @@ for line in sys.stdin:
     if method == "initialize":
         (base / "env").write_text(json.dumps(sorted(os.environ)))
     elif method == "config/read":
-        result = {"layers": [{"name": {"type": "user"}, "config": {"model_reasoning_effort": "high"}}]}
+        profile = base / "profile-config"  # what else the profile sets
+        settings = json.loads(profile.read_text()) if profile.exists() else {}
+        result = {"layers": [{"name": {"type": "sessionFlags"}, "config": flag_config()},
+                             {"name": {"type": "user"}, "config": dict(settings, model_reasoning_effort="high")}]}
         merged = base / "merged-config"
         if p.get("includeLayers") is False and merged.exists():
             result = {"config": json.loads(merged.read_text()), "layers": None}
@@ -149,6 +195,7 @@ for line in sys.stdin:
                 continue  # Keep the connection open without answering the request.
             time.sleep(float(seconds))
         thread = p.get("threadId") or str(uuid.uuid4())
+        ask = start_ask(p["config"] if "mcp_servers" in p["config"] else None)
         history = base / thread
         total = int(history.read_text()) if history.exists() else 0
         unacked = base / (thread + ".unacked")
@@ -222,6 +269,9 @@ for line in sys.stdin:
             write({"id": data["id"], "error": {"message": "no active turn to interrupt"}})
             continue
         assert p["turnId"] == turn
+        if call:
+            ask.cancel(call)
+            call = None
         if (base / "interrupt-before-reply").exists():
             complete("interrupt", "interrupted")
             notify("account/rateLimits/updated", rateLimits=rates)
@@ -244,6 +294,8 @@ for line in sys.stdin:
                tokenUsage=dict(total=usage, last=usage))
         notify("account/rateLimits/updated", rateLimits=rates)
         notify("item/agentMessage/delta", turnId=turn, delta="SECRET_DELTA")
+        if text.startswith("ask "):
+            ask_session(text[4:])
     if method == "turn/start" and text == "block input":
         holder = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
         (base / "holder.pid").write_text(str(holder.pid))
