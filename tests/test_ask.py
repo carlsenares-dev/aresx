@@ -705,8 +705,9 @@ class Commands(Jobs):
                 client = self.client()
                 call = self.asked(client, "Now?")
                 self.cli(*end)
+                # The command returns once it is accepted. Until the run is over, `wait` still reports the question.
+                self.until(lambda: self.states()[-1] == "withdrawn")
                 self.assertEqual(self.wait(code=code)["questions"], [])
-                self.assertEqual(self.states()[-1], "withdrawn")
                 self.assertTrue(client.result(call)[1])
                 self.assertIn("The run ", self.cli("answer", "sample", "late", code=1))
 
@@ -813,8 +814,8 @@ class Agents(Jobs):
             self.start("--ask", prompt="ask which" if tool == CODEX_JOB else "ask:which", code=0)
             self.wait(code=4)
             self.cli("interrupt", "sample")
+            self.until(lambda: self.states() == ["withdrawn"])  # until then `wait` still reports it
             self.assertEqual(self.wait(code=2)["questions"], [])
-            self.assertEqual(self.states(), ["withdrawn"])
 
     def test_without_ask_the_agent_starts_exactly_as_before(self):
         extra = self.work / "extra"
@@ -947,6 +948,7 @@ class ClaudeJobs(Jobs):
         self.reached("release")
         self.assertEqual(self.states(), ["open"])
         self.cli("interrupt", "sample")
+        self.until(lambda: self.states() == ["withdrawn"])  # until then `wait` still reports it
         self.assertEqual(self.wait(code=2)["questions"], [])
         self.assertEqual([(q["state"], q["reason"]) for q in self.questions()], [("withdrawn", "The run ended")])
 

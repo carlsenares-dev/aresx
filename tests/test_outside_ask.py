@@ -395,8 +395,8 @@ class BothAgents:
         self.start("ask:first gate:end", "--ask")
         self.asked()
         sent = self.side("send", "sample", "please ask:status now")
-        until(lambda: self.status()["messages"][-1]["state"] in ("held", "accepted") and
-              len(self.status()["messages"]) == 2, 10)
+        until(lambda: len(self.status()["messages"]) == 2 and
+              self.status()["messages"][-1]["state"] in ("held", "accepted"), 10)
         if self.agent == CODEX:  # Claude takes a message only once the call has returned
             self.assertIn(STILL_OPEN, sent.result()[1])
         self.assertEqual(self.question(1)["state"], "open")
@@ -409,7 +409,8 @@ class BothAgents:
         self.assertEqual(sent.result()[0], 0)
         self.reached("end")
         thanks = self.side("send", "sample", "thanks")
-        until(lambda: len(self.status()["messages"]) == 3, 10)
+        until(lambda: len(self.status()["messages"]) == 3 and
+              self.status()["messages"][-1]["state"] in ("held", "accepted"), 10)  # later, it would start a new turn
         self.open_gate("end")
         code, out, _ = thanks.result()
         self.assertEqual((code, "still open" in out), (0, False), out)
@@ -500,9 +501,9 @@ class BothAgents:
         client = self.client()
         call, number = self.opened(client, "And this?")
         self.open_gate("end")
-        self.wait(timeout=6)
         for each in (1, number):
-            self.ended_as(each, "withdrawn")
+            self.ended_as(each, "withdrawn")  # until then `wait` still reports it
+        self.wait(timeout=6)
         self.refusal(client, call)
         self.refusal(client, client.ask("After the end?"))
         self.assertEqual(len(self.questions()), 2)
@@ -712,8 +713,8 @@ class ClaudeQuestions(BothAgents, Case):
         self.assertIn("main -> second", report)
         self.assertIn("noticed keep -> first", report)
         self.cli("interrupt", "end")
+        self.ended_as(1, "withdrawn", "end")  # until then `wait` still reports it
         self.wait("end", state="interrupted")
-        self.ended_as(1, "withdrawn", "end")
 
     def test_message_during_a_background_subagents_question(self):
         """send's confirmation says that the question is still open."""
@@ -1125,6 +1126,7 @@ class Rules(Case):
         listening = self.side("wait", "sample", "--after-question", "1", "--json")
         self.asked("sample", timeout=0)
         self.open_gate("end")
+        self.ended_as(1, "withdrawn")  # until then `wait` still reports it
         self.wait()
         self.refusal(stale, waiting)
         self.cli("continue", "sample", "ask:current")

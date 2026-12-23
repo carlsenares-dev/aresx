@@ -583,6 +583,8 @@ What can still go wrong, and when.
   and goes on, but its question stays open until its time is up. An answer to it is accepted and reaches nobody.
 - Questions, an answer that crosses the agent's cancellation: when you answer in the moment the agent gives the question up
   (an interrupt, a stop), the answer can be recorded although the agent never read it.
+- Questions, a run that is just ending: right after `interrupt`, or when a turn ends with a question open, `wait` can still
+  report that question for a moment. `answer` then says that it is not open any more, and the next `wait` returns the end.
 - Questions, a very long answer: Claude Code puts a tool result of more than 25,000 tokens into a file, which the job may
   not be allowed to read. An answer near the limit of 40,000 characters gets there in a script with many tokens per
   character.
