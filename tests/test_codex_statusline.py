@@ -2223,6 +2223,14 @@ class PluginFiles(unittest.TestCase):
         self.assertEqual(manifest["version"], claude["version"])
         self.assertEqual(server.VERSION, manifest["version"])
 
+    def test_every_place_names_the_same_license(self):
+        for manifest in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
+            self.assertEqual(json.loads((ROOT / manifest).read_text())["license"], "AGPL-3.0-only", manifest)
+        self.assertEqual((ROOT / "LICENSE").read_text().split("\n")[:2],
+                         ["                    GNU AFFERO GENERAL PUBLIC LICENSE",
+                          "                       Version 3, 19 November 2007"])
+        self.assertIn("(AGPL-3.0-only)", (ROOT / "README.md").read_text(encoding="utf-8"))
+
     def test_both_plugins_name_their_icons_and_the_files_are_there(self):
         import struct
 
