@@ -12,7 +12,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from aresx import store  # noqa: E402
+from aresx import overview, store  # noqa: E402
 from aresx.statusline import (  # noqa: E402
     background, claude_usage, codex_items, jobs, render, report, server, settings)
 
@@ -35,10 +35,10 @@ Last 24h · 1200 requests · 14 sessions
 
 
 def row(name, family="codex", outcome="running", word=None, started=NOW - 250, ended=None, tokens=37_000,
-        stage=None, session=THREAD, folder="/work/repo"):
+        stage=None, session=THREAD, folder="/work/repo", asks=None):
     return jobs.Row(key=f"job:{name}", family=family, name=name, outcome=outcome,
                     word=word or {"running": "running", "done": "done"}.get(outcome, outcome), started=started,
-                    ended=ended, tokens=tokens, stage=stage, session=session, folder=folder)
+                    ended=ended, tokens=tokens, stage=stage, session=session, folder=folder, asks=asks)
 
 
 def feed(*rows, unreadable=0):
@@ -160,6 +160,40 @@ class Rendering(unittest.TestCase):
         self.assertEqual(warned(tree), ["2 jobs: ", " fix-login failed"])
         later = self.build([row("docs"), failed], now=NOW + 45)
         self.assertNotIn("fix-login", text_of(later))
+
+    def test_a_job_that_asks_comes_before_the_running_ones_in_a_color_of_its_own(self):
+        rows = [row("docs", started=NOW - 600), row("fix-login", asks=jobs.Question(NOW - 125, NOW + 3475)),
+                row("bench", outcome="failed", ended=NOW - 20)]
+        tree = self.build(rows)
+        self.assertEqual(lines(tree)[1], "3 jobs, 1 asks: codex bench failed · codex fix-login asks 2m 05s · "
+                                         "codex docs 10m 00s 37k")
+        self.assertEqual(colored(tree, render.ASK), ["1 asks: ", " asks 2m 05s"])
+        self.assertEqual(warned(tree), ["3 jobs", " bench failed"])
+        alone = self.build(rows[1:2])
+        self.assertEqual(lines(alone)[1], "codex fix-login asks 2m 05s")
+        cyan = self.build(rows[1:2], config=settings.Settings(accounts=ONE.accounts, color="cyan"))
+        self.assertEqual(colored(cyan, "magenta"), [" asks 2m 05s"])
+        names = self.build(rows[1:2], config=settings.Settings(accounts=ONE.accounts, show_time=False))
+        self.assertEqual(lines(names)[1], "codex fix-login asks")
+
+    def test_a_long_name_leaves_room_for_the_word_that_the_job_asks(self):
+        name = "a-label-of-sixty-characters-" + "x" * 32
+        asking = row(name, family="claude", asks=jobs.Question(NOW - 3599, NOW + 3475))
+        line = lines(self.build([asking]))[1]
+        self.assertEqual(line, "claude a-label-of-sixty-characters-xxxxxxxxxxx… asks 59m 59s")
+        self.assertLessEqual(len(line), 60)
+        self.assertIn(name[:40], lines(self.build([row(name[:40], asks=asking.asks)]))[1])
+        self.assertIn(name, lines(self.build([row(name)]))[1])
+
+    def test_two_that_ask_the_longest_waiting_first(self):
+        tree = self.build([row("late", started=NOW - 900, asks=jobs.Question(NOW - 5, NOW + 60)),
+                           row("early", started=NOW - 90, asks=jobs.Question(NOW - 60, NOW + 60))])
+        self.assertEqual(lines(tree)[1], "2 jobs, 2 ask: codex early asks 1m 00s · codex late asks 5s")
+
+    def test_a_question_past_its_time_waits_no_longer_though_no_read_has_said_so(self):
+        asking = row("fix-login", asks=jobs.Question(NOW - 125, NOW + 3))
+        self.assertEqual(lines(self.build([asking]))[1], "codex fix-login asks 2m 05s")
+        self.assertEqual(lines(self.build([asking], now=NOW + 3))[1], "codex fix-login 4m 13s 37k")
 
     def test_a_finished_job_shows_done_for_a_minute(self):
         done = row("docs", outcome="done", ended=NOW - 30)
@@ -1534,6 +1568,32 @@ class JobsFromTheStore(unittest.TestCase):
         self.assertEqual((by_name["ok-job"].outcome, by_name["ok-job"].tokens), ("done", 2000))
         self.assertIsNone(by_name["theirs"].session)
         self.assertEqual(by_name["theirs"].outcome, "failed")
+
+    def test_a_question_as_the_overview_gives_it_shows_until_it_is_answered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "asker"
+            path.mkdir(mode=0o700)
+            job = store.new("codex", "asker", "local", "/work/repo", "m", None, "read-only")
+            job.update(state="running", runs=[{"started": store.stamp(), "ended": None, "ask": 600}])
+            question = store.add_question(path, job, "Both?")
+            asking = jobs.job_row(overview.job_row(path, job))
+            store.end_question(path, job, question, "answered", "Yes.")
+            answered = jobs.job_row(overview.job_row(path, job))
+        self.assertEqual(asking.asks, jobs.Question(store.epoch(question["time"]), store.epoch(question["expires"])))
+        self.assertEqual((asking.outcome, answered.outcome, answered.asks), ("running", "running", None))
+
+    def test_a_jobs_question_is_read_only_whole_and_while_its_run_can_take_an_answer(self):
+        asks = {"number": 2, "text": "Both\u001b[2J?", "time": "2026-12-16T10:04:00.000Z",
+                "expires": "2026-12-16T11:04:00.000Z", "count": 1}
+
+        def of(**over):
+            job = {"label": "fix", "agent": "codex", "state": "running", "run_started": "2026-12-16T10:00:00.000Z"}
+            return jobs.job_row({**job, **over}).asks
+        self.assertEqual(of(asks=asks), jobs.Question(1_797_415_440.0, 1_797_419_040.0))
+        self.assertNotIn("Both", repr(of(asks=asks)))  # the row has no use for a model's text
+        for other in ({}, {"asks": None}, {"asks": {**asks, "expires": None}}, {"asks": [asks]},
+                      {"asks": asks, "state": "finishing"}, {"asks": asks, "state": "completed"}):
+            self.assertIsNone(of(**other), other)
 
     def test_review_rows_and_review_jobs(self):
         data = {"jobs": [{"label": "r1-finder", "agent": "codex", "state": "running", "review": "r1",

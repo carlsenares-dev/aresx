@@ -168,7 +168,7 @@ async def connect(cwd, config=(), env=None, *, standalone=False, experimental=Fa
     if standalone and not MAC:
         status, child_status = socket.socketpair()
         status.setblocking(False)
-        args = [sys.executable, ENTRY, "_limits_server", str(os.getpid()), str(child_status.fileno()), *args]
+        args = [*processes.PYTHON, ENTRY, "_limits_server", str(os.getpid()), str(child_status.fileno()), *args]
     parent, child = socket.socketpair()
     try:
         with child:

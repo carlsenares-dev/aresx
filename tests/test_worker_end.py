@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -94,7 +95,7 @@ class End(unittest.TestCase):
         self.agent = agent or Agent(*then)
         with store.edit(self.path) as job:
             job["owner"] = {"pid": os.getpid()}
-        with mock.patch.object(worker, "session_for", lambda job: self.agent):
+        with mock.patch.object(worker, "session_for", lambda job, path: self.agent):
             asyncio.run(asyncio.wait_for(worker.supervise(self.path), 10))
         return store.read(self.path)
 
@@ -195,6 +196,73 @@ class End(unittest.TestCase):
         self.assertEqual(job["runs"][-1]["unfinished"], ["one"])
         self.assertEqual([self.report().count(text) for text in ("answer to first", "noticed", "- one\n")], [1, 1, 1])
         self.assertEqual(len(self.log("background_unfinished")), 1)
+
+    LONG = worker.Waiting("one runs", ["one"], 99)  # without work for longer than the run waits
+
+    def question(self, change=None):
+        """Ask a question, or change the last one, as the server and `answer` do."""
+        with store.edit(self.path) as job:
+            if change is None:
+                job["runs"][-1]["ask"] = 60
+                store.add_question(self.path, job, "Which?")
+            else:
+                change(job["questions"][-1])
+
+    def test_a_question_that_comes_just_before_the_end_holds_the_run(self):
+        """The worker decided on the record from before the question; the record at the seal is what counts."""
+        looks = []
+
+        def asked():
+            self.question()
+            return self.LONG
+
+        def look():
+            looks.append(store.read(self.path)["runs"][-1].get("proposal"))
+            return self.LONG
+
+        def gone():
+            self.question(lambda q: q.update(state="answered", ended=store.timestamp(time.time() - 6)))
+            return self.LONG
+        job = self.run_job(asked, look, look, gone, self.LONG)
+        self.assertEqual(looks, [None, None])
+        self.assertEqual(job["runs"][-1]["unfinished"], ["one"])
+
+    def test_the_wait_for_a_subagent_counts_from_the_end_of_its_question(self):
+        looks = []
+
+        def asked():
+            self.question()
+            return self.LONG
+
+        def end(seconds):
+            def step():
+                looks.append(store.read(self.path)["runs"][-1].get("proposal"))
+                self.question(lambda q: q.update(state="expired", ended=store.timestamp(time.time() - seconds)))
+                return self.LONG
+            return step
+        # Without work for 99 seconds, but the question ended 0 seconds ago, then 3, then 6 of the 5 the run waits.
+        job = self.run_job(asked, end(0), end(3), end(6), self.LONG)
+        self.assertEqual(looks, [None] * 3)
+        self.assertEqual(job["runs"][-1]["unfinished"], ["one"])
+
+    def test_an_open_question_holds_nothing_when_the_agent_is_done(self):
+        def asked():
+            self.question()
+        job = self.run_job(asked)
+        self.assertEqual([(q["state"], q["reason"]) for q in job["questions"]], [("withdrawn", "The run ended")])
+        self.assertEqual([e["state"] for e in self.log("question_ended")], ["withdrawn"])
+
+    def test_a_question_whose_server_died_holds_the_run_no_longer_than_it_waits(self):
+        def asked():
+            self.question()
+            return self.LONG
+
+        def late():
+            self.question(lambda q: q.update(expires=store.timestamp(time.time() - store.QUESTION_GRACE - .1)))
+            return self.LONG
+        job = self.run_job(asked, late, self.LONG)
+        self.assertEqual([q["state"] for q in job["questions"]], ["withdrawn"])
+        self.assertEqual(job["runs"][-1]["unfinished"], ["one"])  # it ended although the subagent still ran
 
     def test_an_event_that_comes_just_before_the_end_counts(self):
         job = self.run_job(lambda: self.agent.events.put_nowait(own_turn("noticed")))

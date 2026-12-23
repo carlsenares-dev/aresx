@@ -16,6 +16,11 @@ It never sleeps to make something happen in time. Where a test needs a certain m
               "NAME noticed"; it first runs a tool at the gate `own` after bg:NAME+, leaves the task NEXT running after
               bg:NAME>NEXT, and fails without a word or a token after bg:NAME!. `NAME.noticed` appears once it ended.
   background  bg:task+ whose task ends right after the turn
+  ask:TEXT    put the question TEXT to the session with the job's `ask` tool, and wait for the answer. An interrupt
+              cancels the call.
+  agent:NAME  leave a subagent running that asks "NAME?". It prints nothing while it waits, also not when the answer is
+              there; it ends once it has the answer and the gate NAME opens. Claude's own turn then answers
+              "NAME noticed: ANSWER".
 Files that exist when it starts change the process:
   claude-die-once       exit after acknowledging the first message, before starting on it, and print its text first
   claude-die-started    exit after starting on the first message, before storing the session
@@ -23,6 +28,7 @@ Files that exist when it starts change the process:
   claude-next-gate      wait at the gate `next` after the result of every turn for messages
   claude-exit           exit with status 1, as soon as it appears and no turn runs
   claude-no-snapshots   never print background_tasks_changed, as versions before 2.1.203
+  claude-ask-status     what the first init, the second and so on (one word each) say about the `ask` server
 """
 from contextlib import suppress
 import json
@@ -40,8 +46,8 @@ if args == ["--version"]:
     sys.exit(print("2.1.354 (Claude Code fixture)"))
 if args == ["--help"]:
     sys.exit(print("  --input-format --output-format --verbose --session-id --resume --permission-mode\n"
-                   "  --permission-prompts --setting-sources --strict-mcp-config --settings --add-dir\n"
-                   "  --effort --dangerously-skip-permissions -n, --name <name>"))
+                   "  --permission-prompts --setting-sources --strict-mcp-config --mcp-config --settings\n"
+                   "  --add-dir --effort --dangerously-skip-permissions -n, --name <name>"))
 
 
 def flag(name):
@@ -89,6 +95,14 @@ def read():
 
 threading.Thread(target=read, daemon=True).start()
 held = []  # messages Claude has and has not started on
+servers = json.loads(flag("--mcp-config") or '{"mcpServers": {}}')["mcpServers"]
+ask = None  # the client of the job's `ask` server
+if servers:
+    from mcp_client import Client  # here, because some tests run a copy of this file from another folder
+    ask = Client(servers["aresx_job"]["command"], servers["aresx_job"]["args"])
+    assert ask.initialize() == ["ask"]
+ask_status = (base / "claude-ask-status").read_text().split() if (base / "claude-ask-status").exists() else []
+subagents = {}  # the call that a subagent waits for: name -> request id
 live = {}  # background tasks that run: name -> the kind of turn Claude takes once it has ended
 notices = []  # the same for ended ones that Claude has not taken in yet
 ended = False  # the end of the input: run what is held, then exit
@@ -129,8 +143,12 @@ def tasks_changed():
             for name in live]})
 
 
+def done(name):
+    return (base / name).exists() and (name not in subagents or not ask.answers[subagents[name]].empty())
+
+
 def notice_ends():
-    for name in [n for n in live if (base / n).exists()]:
+    for name in filter(done, list(live)):
         notices.append((name, live.pop(name)))
         emit({"type": "system", "subtype": "task_notification", "task_id": name, "run_id": f"run-{name}",
               "status": "completed"})
@@ -157,14 +175,17 @@ class Turn:
     def __init__(self, own=None):
         self.own = own  # the ended task that this turn of Claude's own is for
         self.opened, self.joined = ([] if own else list(held)), []
+        self.told = []  # the answers to its questions
         if not own:
             held.clear()
 
     def start(self):
         for message in self.opened:
             lifecycle(message["uuid"], "started")
+        status = ask_status.pop(0) if ask_status else "connected"
         emit({"type": "system", "subtype": "init", "permissionMode": mode, "model": flag("--model"),
-              "cwd": os.getcwd(), "tools": ["Bash", "Read", "Edit"]})
+              "cwd": os.getcwd(), "tools": ["Bash", "Read", "Edit"],
+              "mcp_servers": [{"name": name, "status": status} for name in servers if status != "missing"]})
 
     def text(self):
         return " + ".join(m["message"]["content"] for m in self.opened + self.joined)
@@ -178,6 +199,21 @@ class Turn:
             notices.clear()
             raise
         self.tool_result("toolu_1")
+
+    def ask(self, question):
+        assistant(type="tool_use", id="toolu_ask", name="mcp__aresx_job__ask", input={"question": question})
+        call = ask.ask(question)
+        try:
+            while ask.answers[call].empty():
+                receive(.02)
+                notice_ends()
+        except Interrupted:
+            ask.cancel(call)
+            user(type="tool_result", tool_use_id="toolu_ask", is_error=True, content="The tool use was rejected")
+            notices.clear()
+            raise
+        self.told.append(ask.result(call)[0])
+        self.tool_result("toolu_ask")
 
     def tool_result(self, use):
         """What waited is taken in with it."""
@@ -239,7 +275,12 @@ def run_turn():
         (base / "descendant.new").rename(base / "descendant")
     for task in re.findall(r"\bbg:(\S+)", text) + ["task+"] * ("background" in text):
         turn.leave(task)
+    for name in re.findall(r"\bagent:(\S+)", text):
+        subagents[name] = ask.ask(f"{name}?")
+        turn.leave(name)
     try:
+        for question in re.findall(r"\bask:(\S+)", text):
+            turn.ask(question)
         if "hold" in text or "spawn" in text:
             turn.tool("release")
         if "slow" in text:
@@ -252,7 +293,7 @@ def run_turn():
         turn.end("API Error: overloaded", "api_error")
     else:
         turns = len(transcript.read_text().splitlines())
-        reply = f"done: {turn.text()} (message {turns} of this session)"
+        reply = f"done: {turn.text()} (message {turns} of this session)" + "".join(f", told: {t}" for t in turn.told)
         assistant(type="text", text=reply)
         turn.end(reply)
     if "background" in text:
@@ -276,7 +317,8 @@ def run_own_turn(name, then):
     except Interrupted:
         turn.end(reason="aborted_tools")
         return
-    reply = f"{name} noticed" + (f", done: {turn.text()}" if turn.joined else "")
+    told = f": {ask.result(subagents[name])[0]}" if name in subagents else ""
+    reply = f"{name} noticed{told}" + (f", done: {turn.text()}" if turn.joined else "")
     assistant(type="text", text=reply)
     turn.end(reply)
 

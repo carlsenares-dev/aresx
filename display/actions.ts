@@ -1,4 +1,4 @@
-// Everything the display runs: the plugin's own scripts (reads, send, stop), the report, a terminal window.
+// Everything the display runs: the plugin's own scripts (reads, send, answer, stop), the report, a terminal window.
 import type { EngineInterface, RenderSurface } from 'claude-code'
 import type { Row } from './state'
 import type { Account, Settings } from './settings'
@@ -58,6 +58,17 @@ export function readLog($: EngineInterface, store: string | null, row: Row): Pro
 export function sendMessage($: EngineInterface, store: string | null, row: Row, text: string): Promise<Ran> {
   if (!row.run) return Promise.resolve({ ok: false, stdout: '', problem: 'the overview named no run to send to' })
   return run($, [script($, toolOf(row)), 'send', row.name, '--run', row.run, '--', text], { env: storeEnv(store), timeoutMs: 60_000 })
+}
+
+/**
+ * Answers the row's question. Its number alone is not enough: another job that got the label since (or the store at
+ * the same path) counts its questions from 1 again. With the run the row shows, the script refuses the answer there,
+ * as it does once the question was answered, ran out of time or ended with its run, and says which.
+ */
+export function sendAnswer($: EngineInterface, store: string | null, row: Row, number: number, text: string): Promise<Ran> {
+  if (!row.run) return Promise.resolve({ ok: false, stdout: '', problem: 'the overview named no run to answer' })
+  const argv = [script($, toolOf(row)), 'answer', row.name, '--run', row.run, '--question', String(number), '--', text]
+  return run($, argv, { env: storeEnv(store), timeoutMs: 60_000 })
 }
 
 /**

@@ -1,7 +1,8 @@
 // Reading `codex-job overview --json` into the display's rows, and choosing which rows show where.
 // How old a shown value is follows the one written rule in docs/freshness.md.
-import type { Feed, Outcome, Resume, Row } from './state'
+import type { Feed, Outcome, Question, Resume, Row } from './state'
 import type { Settings } from './settings'
+import { questionText } from './question'
 
 /** How long an ended job stays on the status line ("done", or "failed" first in the warning color). */
 export const LINGER_MS = 60_000
@@ -44,6 +45,16 @@ function resume(value: unknown): Resume | null {
   return { argv: value.argv as string[], cwd, env }
 }
 
+/** A job row's `asks`; null for none, for a script that knows no questions yet, and for one that can't be read. */
+function question(value: unknown): Question | null {
+  if (!isObject(value) || typeof value.text !== 'string') return null
+  const { number } = value
+  const askedMs = time(value.time)
+  const expiresMs = time(value.expires)
+  if (typeof number !== 'number' || !Number.isInteger(number) || number < 1 || askedMs === null || expiresMs === null) return null
+  return { number, text: questionText(value.text), askedMs, expiresMs, count: Math.max(1, count(value.count)) }
+}
+
 /** The job states in which a run can still take a message or a stop. */
 const ACTIONABLE = new Set(['starting', 'running'])
 
@@ -72,6 +83,7 @@ function jobRow(job: Json): Row | null {
     outcome,
     word: job.state === 'finishing' ? 'finishing' : outcome === 'done' ? 'done' : outcome === 'running' ? 'running' : String(job.state),
     canAct: ACTIONABLE.has(String(job.state)),
+    asks: ACTIONABLE.has(String(job.state)) ? question(job.asks) : null,
     model: text(job.model),
     run: text(job.run_key),
     startedMs,
@@ -121,6 +133,7 @@ function reviewRow(review: Json): Row | null {
     outcome,
     word,
     canAct: outcome === 'running',
+    asks: null,
     model: null,
     run: id,
     startedMs,
@@ -190,28 +203,36 @@ export function inScope(row: Row, scope: Scope): boolean {
 /** Ended within the last `windowMs`, or still running. */
 const within = (row: Row, now: number, windowMs: number) => row.endedMs === null || now - row.endedMs < windowMs
 
-/** Failed in the last minute first, then what runs (oldest first), then what ended (newest first). */
+/** The row as it stands at `now`: a question past its time waits no longer, whatever the last read says. */
+export const standing = (row: Row, now: number): Row => (row.asks && now >= row.asks.expiresMs ? { ...row, asks: null } : row)
+
+/**
+ * Failed in the last minute first, then what waits for an answer (the longest first), then what runs (oldest first),
+ * then what ended (newest first).
+ */
 export function ordered(rows: Row[], now: number): Row[] {
-  const rank = (r: Row) => (r.outcome === 'failed' && within(r, now, LINGER_MS) ? 0 : r.outcome === 'running' ? 1 : 2)
+  const rank = (r: Row) =>
+    r.outcome === 'failed' && within(r, now, LINGER_MS) ? 0 : r.asks ? 1 : r.outcome === 'running' ? 2 : 3
   return [...rows].sort((a, b) => {
     const byRank = rank(a) - rank(b)
     if (byRank !== 0) return byRank
-    if (rank(a) === 1) return a.startedMs - b.startedMs
+    if (a.asks && b.asks) return a.asks.askedMs - b.asks.askedMs
+    if (rank(a) === 2) return a.startedMs - b.startedMs
     return (b.endedMs ?? 0) - (a.endedMs ?? 0)
   })
 }
 
-/** The status line's rows: what runs, and what ended in the last minute. */
-export function lineRows(feed: Feed | null, scope: Scope, now: number): Row[] {
+/** The rows of a feed that belong to `scope` and run, or ended in the last `windowMs`, as they stand at `now`. */
+function shownRows(feed: Feed | null, scope: Scope, now: number, windowMs: number): Row[] {
   if (!feed) return []
-  return ordered(feed.rows.filter(r => inScope(r, scope) && within(r, now, LINGER_MS)), now)
+  return ordered(feed.rows.filter(r => inScope(r, scope) && within(r, now, windowMs)).map(r => standing(r, now)), now)
 }
 
+/** The status line's rows: what runs, and what ended in the last minute. */
+export const lineRows = (feed: Feed | null, scope: Scope, now: number): Row[] => shownRows(feed, scope, now, LINGER_MS)
+
 /** The strip's rows: what runs, and what ended in the last half hour. */
-export function stripRows(feed: Feed | null, scope: Scope, now: number): Row[] {
-  if (!feed) return []
-  return ordered(feed.rows.filter(r => inScope(r, scope) && within(r, now, STRIP_WINDOW_MS)), now)
-}
+export const stripRows = (feed: Feed | null, scope: Scope, now: number): Row[] => shownRows(feed, scope, now, STRIP_WINDOW_MS)
 
 /**
  * The time the jobs are shown at. A read launched longer ago than STALE_MS is not shown as current: everything is

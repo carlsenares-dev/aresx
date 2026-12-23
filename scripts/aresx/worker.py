@@ -5,7 +5,8 @@ per agent (how a turn starts, how a message reaches a running turn, how a turn i
 token use are read) sits behind the small session interface that codex.py and claude.py implement:
 
     connect(job)            async context manager that owns the agent's process for this run
-    open(job, opts)         check the model, start or resume the conversation: {"thread", "history"}
+    open(job, opts)         check the model, start or resume the conversation: {"thread", "history"} and, for Codex,
+                            "ignored_folders": the repository's .codex folders it leaves out, as {folder, reason}
     remember(record, opts)  keep what the opened conversation reported in the job record
     check_model(model)      refuse a model the agent does not offer
     effort(job, opts)       the effort a turn runs with (None when the agent picks its own)
@@ -38,6 +39,11 @@ A run ends once no turn runs, no message is held or queued, and the agent does n
 the last of these keeps it open, the job takes messages as an idle one does: they start a new turn. What the agent said
 in turns of its own after the run's last turn is added to that turn's report when the run ends, and the background work
 that it ends without is named there. seal() alone decides both.
+
+A run that may ask (its record has `ask`) gets the `ask` tool: the sessions start ask.py's server with the agent, and
+that server writes the questions into the job's record itself. The worker sees them there. An open question keeps a run
+going as long as the agent still does something by itself, since the agent shows no sign of work while it waits for the
+answer; the end of the run withdraws what is still open.
 """
 import asyncio
 from contextlib import suppress
@@ -87,12 +93,12 @@ def own_text(event):
     return event["text"] if event["status"] == "completed" else None
 
 
-def session_for(job):
+def session_for(job, path):
     if job["agent"] == "claude":
         from .claude import Session
     else:
         from .codex import Session
-    return Session()
+    return Session(path)
 
 
 class Worker:
@@ -118,6 +124,8 @@ class Worker:
             record["thread_id"] = self.thread
             active = self.confirm_history(record, opened["history"])
             self.agent.remember(record, opts)
+            for ignored in opened.get("ignored_folders", []):
+                store.event(self.path, record, "project_config_ignored", **ignored)
         if active:
             raise JobError("The resumed thread still has an active turn. Try again after it ends.")
 
@@ -195,11 +203,27 @@ class Worker:
         """Whether a turn runs or the agent still has messages it will start on by itself."""
         return bool(self.active or self.agent.held())
 
-    def goes_on(self, run, waiting):
+    def goes_on(self, job, waiting):
         """Whether a run that is not busy goes on for what the agent still does by itself. An interrupt ends it:
-        whoever sent it is not waiting for more, also when the last turn had failed and that stays the outcome."""
-        return bool(waiting and not self.interrupted and self.outcome != "interrupted"
-                    and waiting.idle < run.get("background_wait", BACKGROUND_WAIT))
+        whoever sent it is not waiting for more, also when the last turn had failed and that stays the outcome.
+
+        A subagent that waits for an answer shows no work, so its open question holds the run, and the time without
+        work counts again from the moment the question ended."""
+        if not waiting or self.interrupted or self.outcome == "interrupted":
+            return False
+        if store.open_questions(job):
+            return True
+        now = time.time()
+        since = [max(0, now - store.epoch(q["ended"])) for q in job.get("questions") or []
+                 if q["ended"] and q["run"] == len(job["runs"])]
+        return min([waiting.idle, *since]) < job["runs"][-1].get("background_wait", BACKGROUND_WAIT)
+
+    def reason(self, job, waiting):
+        """What a run that is not busy waits for, in words for `status`, or None when it ends."""
+        if not self.goes_on(job, waiting):
+            return None
+        asked = [f"question {q['number']}" for q in store.open_questions(job)]
+        return f"Waiting for an answer to {', '.join(asked)}. {waiting.reason}" if asked else waiting.reason
 
     async def deliver(self, req, delivery, send, opts=None, chosen=None):
         """Give the agent a message. `opts` are a new turn's resolved settings, `chosen` the ones the user set with
@@ -436,7 +460,7 @@ class Worker:
 
     async def run(self):
         job = self.view.read()
-        self.agent = self.agent or session_for(job)
+        self.agent = self.agent or session_for(job, self.path)
         req = next(r for r in job["requests"] if r["state"] == "queued")
         try:
             while True:
@@ -467,7 +491,7 @@ class Worker:
             req = next((r for r in job["requests"] if r["state"] == "queued" and not self.message_is(job, r, "held")), None)
             busy = self.busy()
             left = None if busy else self.agent.waiting()
-            waiting = left.reason if self.goes_on(job["runs"][-1], left) else None
+            waiting = self.reason(job, left)
             if job["runs"][-1].get("waiting") != waiting:
                 with store.edit(self.path) as record:
                     record["runs"][-1]["waiting"] = waiting
@@ -493,7 +517,9 @@ class Worker:
                 continue
             if not busy and not waiting and self.agent.events.empty():
                 with store.edit(self.path) as current:
-                    if store.stopping(self.path, current) or any(r["state"] == "queued" for r in current["requests"]):
+                    # The record as it is now: a question or its answer may have come since it was read above.
+                    if (store.stopping(self.path, current) or any(r["state"] == "queued" for r in current["requests"])
+                            or self.goes_on(current, left)):
                         continue
                     self.unfinished = left.tasks if left else []
                     self.seal(current)
@@ -514,7 +540,8 @@ class Worker:
         if own and own[-1]["status"] == "failed" and self.outcome == "completed":
             self.outcome, self.failure = "failed", own.pop()["text"]  # told by the run's error
         more = [text for text in map(own_text, own) if text]
-        unfinished = [] if store.stopping(self.path, job) else self.unfinished  # a stopped run says that instead
+        stopped = store.stopping(self.path, job)
+        unfinished = [] if stopped else self.unfinished  # a stopped run says that instead
         if unfinished:
             run["unfinished"] = unfinished
             more.append("Not in this report: background work that was still running when the run ended, or that had "
@@ -525,13 +552,14 @@ class Worker:
             self.reported = True
             if unfinished:
                 store.event(self.path, job, "background_unfinished", tasks=unfinished)
+        store.withdraw_questions(self.path, job, stopped)
         run["proposal"] = dict(state=self.outcome, error=self.failure)
         job["state"] = "finishing"
 
 
 async def supervise(path):
     view = store.JobView(path)
-    worker = Worker(path, view, session_for(view.read()))
+    worker = Worker(path, view, session_for(view.read(), path))
     task = asyncio.create_task(worker.run())
     try:
         while not task.done():

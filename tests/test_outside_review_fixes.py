@@ -50,9 +50,9 @@ def load_review_verify():
 
 
 def caller_env():
-    """This process's environment without the variables that mark it as running inside an agent session."""
+    """This process's environment without the variables that mark it as running inside an agent session or a git hook."""
     return {k: v for k, v in os.environ.items()
-            if not k.startswith(("CLAUDE", "CODEX_", "ARESX_")) and k not in ("ANTHROPIC_API_KEY",)}
+            if not k.startswith(("CLAUDE", "CODEX_", "ARESX_", "GIT_")) and k not in ("ANTHROPIC_API_KEY",)}
 
 
 def summary_line(stdout):

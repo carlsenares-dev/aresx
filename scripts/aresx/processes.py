@@ -22,6 +22,7 @@ from . import private
 MAC = sys.platform == "darwin"
 # Internal commands (_bootstrap, _guard, _supervise, _limits_server) run this package as a script, for every agent.
 ENTRY = str(Path(__file__).resolve().parent)
+PYTHON = [sys.executable, "-E", "-s"]  # as python.sh starts aresx, for the processes it starts itself
 LABEL_PREFIX = "local.aresx."
 LIB = ctypes.CDLL("/usr/lib/libproc.dylib" if MAC else None, use_errno=True)
 agent_umask = -1  # inherit the current mask if called outside an entry point
@@ -355,7 +356,7 @@ def guard(directory, key, fd, deadline):
             store.locked(lifetime.fileno(), 0), socket.socket(fileno=fd) as control:
         parent, child = socket.socketpair()
         with parent, child:
-            proc = subprocess.Popen([sys.executable, ENTRY, "_supervise", str(directory), str(child.fileno())],
+            proc = subprocess.Popen([*PYTHON, ENTRY, "_supervise", str(directory), str(child.fileno())],
                                     pass_fds=(child.fileno(),), env=dict(os.environ, ARESX_JOB_WORKER="1"))
             child.close()
             committed = False
@@ -398,7 +399,7 @@ def guard(directory, key, fd, deadline):
 
 def spawn_guard(directory, key, sock, deadline, env):
     with private.open_file(directory / "supervisor.log", "ab", buffering=0) as log:
-        return subprocess.Popen([sys.executable, ENTRY, "_guard", str(directory), key, str(sock.fileno()), str(deadline)],
+        return subprocess.Popen([*PYTHON, ENTRY, "_guard", str(directory), key, str(sock.fileno()), str(deadline)],
                                 pass_fds=(sock.fileno(),), env=env, cwd=directory, start_new_session=True,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 
@@ -646,7 +647,7 @@ def launch_channel(directory, key, env, deadline):
             marker = Path(directory) / (".launch-target-" + name)
             private.atomic(marker, target.encode())
             load_service(Path(directory), domain, session, name,
-                         [sys.executable, ENTRY, "_bootstrap", str(directory), short, str(deadline), target], deadline)
+                         [*PYTHON, ENTRY, "_bootstrap", str(directory), short, str(deadline), target], deadline)
             listener.settimeout(remaining(deadline))
             with listener.accept()[0] as bootstrap_sock:
                 bootstrap_sock.settimeout(remaining(deadline))

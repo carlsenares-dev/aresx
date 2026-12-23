@@ -10,5 +10,16 @@ export const NO_LINES = null as Lines | null
 export const NO_CONVERSATION: Conversation = { sessionId: null, cwd: null }
 export const NO_NOTICE = null as string | null
 export const NO_TOLD = [] as string[]
-export const HIDDEN_STRIP: Strip = { isShown: false, open: null, armed: null, armedAt: 0, dismissed: [], sent: 0 }
+export const HIDDEN_STRIP: Strip = {
+  isShown: false,
+  open: null,
+  armed: null,
+  armedAt: 0,
+  dismissed: [],
+  sent: 0,
+  typing: null,
+  refused: null,
+  answered: null,
+  whole: null,
+}
 export const NO_PANEL: Panel = { note: null }

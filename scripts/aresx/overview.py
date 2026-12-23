@@ -61,14 +61,17 @@ def recent(row, now, within):
 
 def job_row(path, job):
     """The job as a display shows it: its current run's start, tokens and report (a continued job's earlier runs
-    are not what runs now), with the run's key, so an action on it can name the run it means."""
+    are not what runs now), with the run's key, so an action on it can name the run it means. `asks` is the oldest
+    question that waits for an answer, with the number of open ones, or None."""
     row = store.summary(job)
+    asked = store.open_questions(job)
     busy = job["state"] in store.BUSY
     last = job["runs"][-1] if job["runs"] else None
     row.update(ended=None if busy else (last or {}).get("ended") or job["last_activity"], error=job.get("error"),
                worktree=job["worktree"], caller=job.get("caller") or {}, report=None, resume=None,
                run=len(job["runs"]), run_key=store.run_key(job) if last else None,
-               run_started=(last or {}).get("started") or job["started"], run_tokens=store.run_tokens(job))
+               run_started=(last or {}).get("started") or job["started"], run_tokens=store.run_tokens(job),
+               asks=dict({k: asked[0][k] for k in store.ASKED}, count=len(asked)) if asked else None)
     if not busy:
         turn = store.run_turn(job, last) if last else None
         if turn and turn.get("report"):

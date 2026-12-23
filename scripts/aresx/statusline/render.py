@@ -16,12 +16,17 @@ from .words import clock_text, tokens_text
 
 WARN = "yellow"
 DIM = "status-metadata"
+ASK, ASK_BESIDE = "cyan", "magenta"
+"""What waits for an answer: no alarm, but not to be overlooked. The second where the line itself has the first."""
 COLORS = {"normal": None, "grey": DIM, "blue": "blue", "green": "green", "cyan": "cyan", "purple": "magenta",
           "orange": "#D77757"}
 """The line's colors by their plain names (settings.COLORS): the terminal's own named colors, which look like
 their names in its theme, Codex's metadata grey, and Claude's orange."""
 JOB_GAP = " · "
 MAX_JOBS = 10
+ASKING_NAME = 40
+"""Characters of the name of a job that asks: a job's label can have 60, and with a lone job nothing before the name says
+that it asks. Shortened, `claude <name> asks 59m 59s` fits a row of 60 cells."""
 STALE_PERIODS = 3
 USAGE_OVERDUE = 120
 """Seconds usage may be wanted without any account's read ending before the usage part shows `?`."""
@@ -30,11 +35,16 @@ LIMITS = {"bytes": 64 * 1024, "nodes": 256, "depth": 16, "text": 16 * 1024}
 
 
 def job_segments(row, settings, at):
-    """One job: `codex fix-login 4m 10s 37k`; a review shows its stage; an ended one `done`, `failed`, `stopped`."""
+    """One job: `codex fix-login 4m 10s 37k`; a review shows its stage; an ended one `done`, `failed`, `stopped`. One
+    that waits for an answer says so and for how long: `codex fix-login asks 2m 05s`."""
     segments = [(row.family, "dim")]
     if row.outcome != "running":
         segments.append((f" {row.name} {row.word}", "warn" if row.outcome == "failed" else "base"))
         return segments
+    if row.asks:
+        waited = f" {clock_text(at - row.asks.asked)}" if settings.show_time else ""
+        name = row.name if len(row.name) <= ASKING_NAME else f"{row.name[:ASKING_NAME - 1]}…"
+        return [*segments, (f" {name}", "base"), (f" asks{waited}", "ask")]
     words = [row.name]
     if settings.show_time:
         words.append(clock_text(at - row.started))
@@ -51,17 +61,19 @@ def job_segments(row, settings, at):
 
 def jobs_segments(rows, settings, at, notes, max_jobs=MAX_JOBS):
     """The jobs part. The provider can't see the row's width and Codex cuts it at the end, so what must survive
-    comes first: the count (with two or more jobs), then the notes ((text, tone) pairs), then the jobs."""
-    head = []
+    comes first: the count (with two or more jobs) and how many of them ask, then the notes ((text, tone) pairs),
+    then the jobs."""
+    segments = []
     if len(rows) > 1:
         failed = any(r.outcome == "failed" for r in rows)
-        head.append((f"{len(rows)} jobs", "warn" if failed else "base"))
-    head.extend(notes)
-    segments = []
-    for i, part in enumerate(head):
-        if i:
+        segments.append((f"{len(rows)} jobs", "warn" if failed else "base"))
+        asking = sum(1 for r in rows if r.asks)
+        if asking:
+            segments += [(", ", "base"), (f"{asking} ask{'s' if asking == 1 else ''}", "ask")]
+    for note in notes:
+        if segments:
             segments.append((JOB_GAP, "dim"))
-        segments.append(part)
+        segments.append(note)
     if not rows:
         return segments
     if segments:
@@ -137,7 +149,10 @@ def usage_words(held, settings, now, overdue=False):
 
 
 def _color(tone, line_color=None):
-    """A tone's color: the warning color, dim, or the line's own (None: the terminal's text color)."""
+    """A tone's color: the warning color, a waiting question's, dim, or the line's own (None: the terminal's text
+    color)."""
+    if tone == "ask":
+        return ASK if line_color != ASK else ASK_BESIDE
     return WARN if tone == "warn" else DIM if tone == "dim" else line_color
 
 

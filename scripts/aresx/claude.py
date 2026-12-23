@@ -44,7 +44,7 @@ import shutil
 import sys
 import uuid
 
-from . import processes, store
+from . import ask, processes, store
 from .processes import Disconnected, JobError, Rejected
 from .worker import Retry, TurnEnded, Waiting
 
@@ -248,7 +248,8 @@ def settings(mode, folders):
     return {"permissions": permissions, "sandbox": sandbox}
 
 
-def command(exe, job, opts, session, resume):
+def command(exe, job, opts, session, resume, server=None):
+    """`server` is the one that gives the job its `ask` tool (ask.server), or None."""
     folders = [job["worktree"], *job["add_dirs"]]
     cmd = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
            "--model", opts["model"], "--name", f"claude-job {job['label']}",
@@ -260,10 +261,19 @@ def command(exe, job, opts, session, resume):
     if opts["sandbox"] == "danger-full-access":
         cmd += ["--dangerously-skip-permissions"]
     else:
+        config = settings(opts["sandbox"], folders)
+        if server:
+            config["permissions"].setdefault("allow", []).append(f"mcp__{ask.NAME}__{ask.TOOL}")
         # No settings files, hooks or MCP servers from the user or the repository: the mode alone decides.
         cmd += ["--permission-mode", permission_mode(opts["sandbox"]), "--permission-prompts", "none",
                 "--setting-sources", "", "--strict-mcp-config",
-                "--settings", json.dumps(settings(opts["sandbox"], folders))]
+                "--settings", json.dumps(config)]
+    if server:
+        # alwaysLoad: the tool is there from the first turn, without a search for it. The timeout, in milliseconds,
+        # replaces the user's own and Claude Code's 30 minutes.
+        cmd += ["--mcp-config", json.dumps({"mcpServers": {ask.NAME: {
+            "command": server["command"], "args": server["args"], "alwaysLoad": True,
+            "timeout": server["timeout"] * 1000}}})]
     return cmd
 
 
@@ -371,13 +381,15 @@ class Process:
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, path=None):
+        self.path = path  # the job's folder
         self.events = asyncio.Queue()
         self.exe = None
         self.process = None
         self.tasks = []
         self.generation = 0
         self.running = None  # (model, effort, sandbox) of the live process
+        self.expects_ask = False  # the process was started with the ask server, and its first init is still to come
         self.thread = None
         self.created = False  # whether Claude has stored this session, so --resume finds it
         self.acks = {}
@@ -423,13 +435,15 @@ class Session:
     async def spawn(self, job, opts):
         await self.stop_process()
         env = process_environment(opts["sandbox"])
+        server = ask.server(job, self.path)
         proc = await asyncio.create_subprocess_exec(
-            *command(self.exe, job, opts, self.thread, self.created), cwd=job["worktree"], env=env,
+            *command(self.exe, job, opts, self.thread, self.created, server), cwd=job["worktree"], env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             limit=64 * 1024 * 1024, umask=processes.agent_umask)
         self.process = Process(proc)
         self.unclaimed = []  # an earlier process's own turn ended with it
         self.running = (opts["model"], opts["effort"], opts["sandbox"])
+        self.expects_ask = server is not None
         self.errors.clear()
         self.tasks = [asyncio.create_task(self.read(self.process, self.generation)),
                       asyncio.create_task(self.read_errors(proc))]
@@ -680,6 +694,12 @@ class Session:
             if event.get("permissionMode") != expected:
                 return [{"type": "closed", "error": f"Claude started in permission mode "
                                                     f"{event.get('permissionMode')}, not {expected}"}]
+            # Only the first one, before Claude has worked without the tool. A server that is still starting is
+            # `pending`; one that ends later fails the calls to it, which Claude sees.
+            expected_ask, self.expects_ask = self.expects_ask, False
+            status = next((s.get("status") for s in event.get("mcp_servers") or [] if s.get("name") == ask.NAME), "missing")
+            if expected_ask and status in ("missing", "failed"):
+                return [{"type": "closed", "error": f"Claude started without the job's ask tool (its server: {status})"}]
             return []
         if kind == "command_lifecycle":
             message, state = event.get("command_uuid"), event.get("state")

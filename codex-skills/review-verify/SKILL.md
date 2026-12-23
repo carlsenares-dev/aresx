@@ -5,7 +5,7 @@ description: Review a branch, committed diff or GitHub pull request with indepen
 
 The executable is `../../scripts/review-verify`, a path relative to the folder
 that holds this SKILL.md. Resolve it to an absolute path and run it with
-Python 3.9 or later. Quote it, and pass user-provided paths and options as
+`/bin/sh`, which finds a Python 3.9 or later. Quote it, and pass user-provided paths and options as
 literal shell arguments.
 
 Run it outside the Codex sandbox (ask for escalated permissions): it starts
@@ -22,7 +22,7 @@ or patch file. For a GitHub pull request, pass `--pr NUMBER` in place of
 `--range`. This uses the GitHub CLI.
 
 ```bash
-python3 "/abs/path/to/scripts/review-verify" -C "/path/to/checkout" --range main..feature
+/bin/sh "/abs/path/to/scripts/review-verify" -C "/path/to/checkout" --range main..feature
 ```
 
 A review can take many minutes. If a command may not run that long, start it
