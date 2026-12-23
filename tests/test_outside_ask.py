@@ -704,6 +704,8 @@ class ClaudeQuestions(BothAgents, Case):
         self.assertIn("What about keep?", said)
         self.assertIn("What about main?", said)
         self.cli("answer", "keep", "--question", "2", "second")
+        # Claude reports on the subagent in a turn of its own only if this one is over by then.
+        until(lambda: self.status("keep")["turns"][-1]["ended"], 10)
         self.cli("answer", "keep", "first")
         self.wait("keep")
         report = self.report("keep")

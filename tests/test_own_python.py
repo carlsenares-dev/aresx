@@ -101,10 +101,10 @@ class OwnPython(unittest.TestCase):
                 # From another folder, only VIRTUAL_ENV tells that this is an environment.
                 with mock.patch.dict(self.env, VIRTUAL_ENV=f"{self.venv}/"):
                     self.check(*command, shell=shell, cwd=self.base)
-                # Started by its bare name, in its own folder.
-                result = subprocess.run([*shell, "codex-job", "--help"], cwd=SCRIPTS, env=self.env, capture_output=True,
-                                        text=True, timeout=60)
-                self.assertEqual((result.returncode, self.mark.exists()), (0, False), result.stderr)
+                    # Started by its bare name, in its own folder.
+                    result = subprocess.run([*shell, "codex-job", "--help"], cwd=SCRIPTS, env=self.env,
+                                            capture_output=True, text=True, timeout=60)
+                    self.assertEqual((result.returncode, self.mark.exists()), (0, False), result.stderr)
 
     def test_a_link_without_readlink_runs_nothing_from_the_current_folder(self):
         """Some systems have no /usr/bin/readlink. Then the first Python on PATH runs the script, as it always did."""
